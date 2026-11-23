@@ -101,6 +101,7 @@ class LoggingSettings(ProvenancedMixin, SyncTrackedModel):
         "panorama_managed",
         "panorama_log_type_gaps",
         "email_alerting_for_critical_system_events",
+        "critical_email_filter_unread",
         "central_store_delivery_healthy",
         "central_store_status_collected",
     )
@@ -238,11 +239,27 @@ class LoggingSettings(ProvenancedMixin, SyncTrackedModel):
 
     # --- PAN-LOG-008 ---------------------------------------------------------------------
     #: Whether a System-log match list whose filter includes critical severity names an email
-    #: server profile - the configuration half of "critical events alert by email". No query
-    #: rests on it: the control is discharged onto the engineer, because its own floor is "not
-    #: required where SIEM alerting already covers critical events". The column exists so that
-    #: answer can be applied to a stored reading.
+    #: server profile - the configuration half of "critical events alert by email". Written on
+    #: the expectation that NO QUERY would rest on it: the control is discharged onto the
+    #: engineer, because its own floor is "not required where SIEM alerting already covers
+    #: critical events". The catalog shipped a baseline query on it anyway, and that disagreement
+    #: is recorded in the control entry rather than settled here. Since 2026-11-23 a second query
+    #: rests on it too - PAN-LOG-008's arm, with the column below.
     email_alerting_for_critical_system_events = models.BooleanField(default=False)
+    #: THE FILTERS THE COLUMN ABOVE ANSWERED YES ON AND NOBODY FULLY READ, joined by ` | `, and
+    #: EMPTY WHEN THERE IS NOTHING TO REVIEW. A System filter may test severity and a dimension
+    #: this normalizer does not parse in one expression - `((device_name eq FW-1) or (device_name
+    #: eq FW-2)) and ((severity eq high) or (severity eq critical))` is a client's own, measured
+    #: 2026-11-23 - and `read_severity_filter` skips the part it cannot read rather than
+    #: abandoning the filter. Skipping is exact under `or` and an ASSUMPTION under `and`, so the
+    #: expression is kept and PAN-LOG-008's arm hands it to an engineer to confirm at
+    #: Device > Log Settings > System.
+    #:
+    #: THE FILTER TEXT AND NOT A FLAG, for two reasons: the engineer cannot check the assumption
+    #: without the expression, and a finding that prints it needs nothing downstream to re-parse
+    #: a filter. Truncated to the field width by the normalizer, which is why an entry's own
+    #: `filter` is also in `log_settings_match_lists` in full.
+    critical_email_filter_unread = models.CharField(max_length=512, blank=True, default="")
 
     # --- PAN-LOG-010 ---------------------------------------------------------------------
     #: Whether the firewall reports itself connected to its Panorama, Log Collector or Strata

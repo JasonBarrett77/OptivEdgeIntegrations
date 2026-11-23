@@ -13128,6 +13128,116 @@ class LogSettingsFilterParseTests(SimpleTestCase):
         self.assertFalse(filter_is_unrestricted("(severity geq high)"))
         self.assertFalse(filter_is_unrestricted("(admin eq 'oep-nobody')"))
 
+    def test_a_connective_with_no_whitespace_on_one_side_still_splits(self):
+        """THE ONE ANSWER THIS FUNCTION CHANGED, 2026-11-23, and it was a defect.
+
+        A client's System filter carried `)or (` with no space before the connective. The split
+        was `\\s+(and|or)\\s+`, so the whole expression stayed ONE term, and a term holding two
+        severity tests was read as whichever came first - high, here, with critical dropped and
+        no sign that anything had been missed.
+        """
+        self.assertEqual(self._covered("( severity eq high )or ( severity eq critical )"),
+                         {"high", "critical"})
+        self.assertEqual(self._covered("(severity eq critical)and (severity eq high)"), set(),
+                         "and still intersects: one log is not two severities")
+
+    def test_a_value_containing_the_letters_or_does_not_split_the_filter(self):
+        """The connective's boundary is a non-word character, so `or` inside a word is a word.
+
+        Without that, `'forward'` would split into `'f` and `ward'` and a readable filter would
+        report as unreadable. The hyphen is excluded for the same reason, because a severity
+        value may carry one.
+        """
+        from optivedge_integrations.integrations.platforms.pan_os.normalization.log_settings import (
+            _CONNECTIVE)
+        for text in ("(misc eq 'forward')", "(subtype eq brand)", "(severity geq high-ish)"):
+            self.assertEqual(len(_CONNECTIVE.split(text)), 1, text)
+
+
+class SeverityFilterSkipReadingTests(SimpleTestCase):
+    """`read_severity_filter`: the SAME filter read for PAN-LOG-008's question instead of 003's.
+
+    PAN-LOG-003 asks whether a severity leaves the box in full, so a term it cannot read
+    discredits the filter - rule 3, and `severities_covered` keeps it. PAN-LOG-008 asks whether
+    a critical event reaches a mailbox at all, where a `device_name` term narrows WHICH FIREWALLS
+    email and says nothing about the severity test beside it. These pin the second reading and
+    that the first did not move.
+
+    From a client estate, 2026-11-23: the filter below is theirs, the Forward Method named an
+    email object, and the control reported No.
+    """
+
+    CLIENT = ("((device_name eq FWNAME-1) or (device_name eq FWNAME-2)) and "
+              "((severity eq high) or (severity eq critical))")
+    CLIENT_UNSPACED = ("( device_name eq FWNAME-3 )or ( device_name eq FWNAME-4 ) and "
+                       "((severity eq high) or (severity eq critical))")
+
+    def _read(self, text):
+        from optivedge_integrations.integrations.platforms.pan_os.normalization.log_settings import (
+            read_severity_filter)
+        return read_severity_filter(text)
+
+    def test_the_clients_filter_admits_critical_and_reports_that_it_was_not_fully_read(self):
+        for text in (self.CLIENT, self.CLIENT_UNSPACED):
+            with self.subTest(text):
+                severities, fully_read = self._read(text)
+
+                self.assertIn("critical", severities)
+                self.assertFalse(fully_read, "the device_name terms were not read")
+
+    def test_the_old_reading_of_the_clients_filter_is_unchanged(self):
+        """Rule 3 still applies at `severities_covered`, so PAN-LOG-003 reports what it did."""
+        from optivedge_integrations.integrations.platforms.pan_os.normalization.log_settings import (
+            severities_covered)
+        for text in (self.CLIENT, self.CLIENT_UNSPACED):
+            with self.subTest(text):
+                self.assertEqual(severities_covered(text), set())
+
+    def test_extra_whitespace_is_absorbed(self):
+        severities, fully_read = self._read(
+            "(severity eq critical)   or   (severity eq high)")
+
+        self.assertEqual(severities, {"critical", "high"})
+        self.assertTrue(fully_read)
+
+    def test_and_still_intersects_over_the_terms_that_were_read(self):
+        """A filter demanding two severities of one log matches none, and skipping a term must
+        not turn that into coverage."""
+        self.assertEqual(self._read("(severity eq high) and (severity eq critical)"),
+                         (set(), True))
+        self.assertEqual(
+            self._read("(device_name eq FW-1) and (severity eq high) and (severity eq critical)"),
+            (set(), False))
+
+    def test_a_skipped_term_does_not_shift_the_next_one_onto_the_wrong_operator(self):
+        """The fold uses the connective that PRECEDED each kept term. With the middle term
+        skipped, `critical` arrives on its own `or` and unions rather than intersecting."""
+        severities, fully_read = self._read(
+            "(severity eq low) and (subtype eq general) or (severity eq critical)")
+
+        self.assertEqual(severities, {"low", "critical"})
+        self.assertFalse(fully_read)
+
+    def test_a_filter_with_no_severity_test_at_all_admits_nothing(self):
+        self.assertEqual(self._read("(admin eq 'oep-nobody')"), (set(), False))
+
+    def test_an_unknown_severity_value_is_an_unread_term_rather_than_an_empty_set(self):
+        """`severity eq nonsense` matched the term pattern and resolved to no severity. Reported
+        as unread, so a caller cannot mistake it for a filter that was understood."""
+        self.assertEqual(self._read("(severity eq nonsense)"), (set(), False))
+
+    def test_two_severity_tests_in_one_unsplit_term_are_not_read(self):
+        """THE GUARD AGAINST THE OLD DEFECT. `findall` sees two tests and the connective between
+        them was never separated, so the term is unread rather than read as its first half. The
+        split handles the client's `)or (`; this is what catches whatever spelling it does not.
+        """
+        self.assertEqual(self._read("(severity eq high;severity eq critical)"), (set(), False))
+
+    def test_an_unrestricted_filter_is_every_severity_and_fully_read(self):
+        from optivedge_integrations.integrations.models import SYSTEM_LOG_SEVERITIES
+        self.assertEqual(self._read("All Logs"), (set(SYSTEM_LOG_SEVERITIES), True))
+        self.assertEqual(self._read(""), (set(SYSTEM_LOG_SEVERITIES), True))
+
 
 class LogServerTransportGradeTests(SimpleTestCase):
     """Four grades for two measured enums, and the fourth is the state nothing can settle.
@@ -13663,6 +13773,68 @@ class LogSettingsNormalizationTests(TestCase):
         row = LoggingSettings.objects.get(appliance=self.appliance)
         self.assertFalse(row.email_alerting_for_critical_system_events,
                          "a filter that excludes critical does not alert on critical")
+        self.assertEqual(row.critical_email_filter_unread, "",
+                         "nothing to review: the filter was read and it said no")
+
+    def _client_filter_estate(self, *filters):
+        """One email profile that exists, and a System match list entry per filter naming it."""
+        return self._config(shared_log_settings={
+            "email": {"entry": [{"@name": "m1", "server": {"entry": [
+                {"@name": "r1", "gateway": "10.0.0.9", "protocol": "SMTP"}]}}]},
+            "system": {"match-list": {"entry": [
+                {"@name": f"e{index}", "filter": text, "send-email": {"member": ["m1"]}}
+                for index, text in enumerate(filters)]}}})
+
+    def test_a_filter_that_also_names_its_firewalls_still_alerts_on_critical(self):
+        """A CLIENT'S OWN FILTER, 2026-11-23, and the control reported No on it.
+
+        `device_name` narrows WHICH FIREWALLS email and says nothing about the severity test
+        beside it, so the alert is real. This read as No because the parse abandoned any filter
+        holding a term it could not read - correct for PAN-LOG-003's question and backwards for
+        this one.
+        """
+        from optivedge_integrations.integrations.models import LoggingSettings
+        text = ("((device_name eq FWNAME-1) or (device_name eq FWNAME-2)) and "
+                "((severity eq high) or (severity eq critical))")
+        self._normalize(self._client_filter_estate(text))
+        row = LoggingSettings.objects.get(appliance=self.appliance)
+
+        self.assertTrue(row.email_alerting_for_critical_system_events)
+        self.assertEqual(row.critical_email_filter_unread, text,
+                         "and the expression goes with it, because an `and` over an unread term "
+                         "is an assumption only an engineer can confirm")
+
+    def test_a_filter_read_in_full_leaves_nothing_to_review(self):
+        from optivedge_integrations.integrations.models import LoggingSettings
+        self._normalize(self._client_filter_estate("(severity geq high)"))
+        row = LoggingSettings.objects.get(appliance=self.appliance)
+
+        self.assertTrue(row.email_alerting_for_critical_system_events)
+        self.assertEqual(row.critical_email_filter_unread, "")
+
+    def test_every_unread_filter_behind_the_answer_is_kept_not_just_the_first(self):
+        """Two entries can both alert on critical through filters nobody read, and an engineer
+        validating one of them has validated one of them."""
+        from optivedge_integrations.integrations.models import LoggingSettings
+        first = "(device_name eq FWNAME-1) and (severity eq critical)"
+        second = "(subtype eq general) and (severity geq high)"
+        self._normalize(self._client_filter_estate(first, second))
+        row = LoggingSettings.objects.get(appliance=self.appliance)
+
+        self.assertEqual(row.critical_email_filter_unread, f"{first} | {second}")
+
+    def test_an_unread_filter_naming_a_profile_that_does_not_exist_reviews_nothing(self):
+        """The existence rule is unchanged: a member naming nothing delivers nothing, so there
+        is no alert to assume and nothing for an engineer to confirm."""
+        from optivedge_integrations.integrations.models import LoggingSettings
+        self._normalize(self._config(shared_log_settings={
+            "system": {"match-list": {"entry": [
+                {"@name": "a", "filter": "(device_name eq FWNAME-1) and (severity eq critical)",
+                 "send-email": {"member": ["no-such-profile"]}}]}}}))
+        row = LoggingSettings.objects.get(appliance=self.appliance)
+
+        self.assertFalse(row.email_alerting_for_critical_system_events)
+        self.assertEqual(row.critical_email_filter_unread, "")
 
     def test_no_merged_snapshot_writes_nothing_rather_than_an_empty_verdict(self):
         from optivedge_integrations.integrations.platforms.pan_os.normalization import (

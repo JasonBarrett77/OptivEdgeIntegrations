@@ -129,7 +129,14 @@ _SEVERITY_RANK = {name: index for index, name in enumerate(reversed(SYSTEM_LOG_S
 UNRESTRICTED_FILTERS = frozenset({"", "all logs", "all"})
 
 _SEVERITY_TERM = re.compile(r"\bseverity\s+(eq|neq|geq|leq)\s+'?([a-z-]+)'?", re.IGNORECASE)
-_CONNECTIVE = re.compile(r"\s+(and|or)\s+", re.IGNORECASE)
+#: THE CONNECTIVE NEEDS NO WHITESPACE AROUND IT, measured on a client estate 2026-11-23: a
+#: System filter carried `( device_name eq FWNAME-3 )or ( device_name eq FWNAME-4 )`, which the
+#: earlier `\s+(and|or)\s+` left as ONE term - and a term holding two tests was read as
+#: whichever came first. So the boundary is a non-word character rather than a space, with the
+#: hyphen excluded because a severity value may carry one: `brand` and `'for'` do not split,
+#: `)or (` does. A value that is LITERALLY `or` would split, and the terms either side of it are
+#: then unreadable, which `read_severity_filter` reports rather than guesses at.
+_CONNECTIVE = re.compile(r"(?<![\w-])(and|or)(?![\w-])", re.IGNORECASE)
 
 #: Every stored value for an ABSENT key, with the measurement that licenses it. They live in one
 #: block so a reviewer can read the domain's whole set of claims about PAN-OS in one place, and
@@ -253,8 +260,71 @@ def _term_severities(operator: str, value: str) -> set[str]:
     return set()
 
 
+def _term_severities_in(term: str) -> set[str] | None:
+    """The severities ONE term admits, or None when the term could not be read.
+
+    None covers three shapes and they are one fact - nothing about severity was established
+    here: a term testing another dimension (`subtype eq general`), a term whose severity value
+    is not one of the five (`severity eq nonsense`), and a term holding MORE than one severity
+    test, which happens only when the split did not separate them and so leaves the connective
+    between the two unknown. Reading the first and dropping the rest is what the earlier
+    `search` did, and it answered `( severity eq high )or ( severity eq critical )` with high
+    alone.
+    """
+    matches = _SEVERITY_TERM.findall(term)
+    if len(matches) != 1:
+        return None
+    operator, value = matches[0]
+    return _term_severities(operator.lower(), value.lower()) or None
+
+
+def read_severity_filter(text: str) -> tuple[set[str], bool]:
+    """(the severities a filter's severity tests admit, whether every term was read).
+
+    TWO CONTROLS ASK TWO DIFFERENT QUESTIONS OF ONE FILTER, which is why the pair comes back
+    together rather than one answer serving both. PAN-LOG-003 asks whether a severity leaves the
+    box IN FULL, so a term it cannot read is a reason to doubt the whole filter -
+    `severities_covered` below is that question and keeps its old answer. PAN-LOG-008 asks
+    whether a critical event reaches a mailbox AT ALL, and there a `device_name` term is not a
+    reason to doubt the severity test beside it: it narrows which firewalls email, not which
+    severities.
+
+    SO AN UNREADABLE TERM IS SKIPPED HERE RATHER THAN FATAL, and the second half of the return
+    says it happened. Skipping is EXACT under `or`, where a union only widens, and an ASSUMPTION
+    under `and`, where the real coverage is narrower than what comes back. Nothing in this module
+    can settle that assumption, so the caller carries it to an engineer - see PAN-LOG-008's arm,
+    which reports the filter it could not read rather than passing the appliance quietly (Jason,
+    2026-11-23, from a client estate whose critical-event email filter named its firewalls).
+
+    The fold honours the connective that PRECEDED each kept term, so a skipped term does not
+    shift the terms after it onto the wrong operator, and `(severity eq high) and (severity eq
+    critical)` still intersects to nothing - a filter demanding two severities of one log matches
+    none. Parentheses are still not understood: the split is textual, so terms fold left to right
+    whatever the brackets say. A filter that needs them read is one this returns False for, which
+    is the honest outcome rather than a wrong set.
+    """
+    if filter_is_unrestricted(text):
+        return set(SYSTEM_LOG_SEVERITIES), True
+    parts = _CONNECTIVE.split(text.strip())
+    terms, connectives = parts[0::2], [c.lower() for c in parts[1::2]]
+    fully_read = True
+    kept: list[tuple[str, set[str]]] = []
+    for index, term in enumerate(terms):
+        found = _term_severities_in(term)
+        if found is None:
+            fully_read = False
+            continue
+        kept.append((connectives[index - 1] if index else "", found))
+    if not kept:
+        return set(), False
+    result = kept[0][1]
+    for connective, found in kept[1:]:
+        result = (result & found) if connective == "and" else (result | found)
+    return result, fully_read
+
+
 def severities_covered(text: str) -> set[str]:
-    """Which System-log severities a filter admits.
+    """Which System-log severities a filter admits, where the WHOLE filter was read.
 
     THE DEVICE EVALUATES THIS EXPRESSION - it is what decides which System logs reach the
     collector - so it is configuration, and turning it into a severity set is a parse. There is
@@ -275,26 +345,18 @@ def severities_covered(text: str) -> set[str]:
 
     The term split is textual and does not understand nested parentheses, so a nested expression
     falls to rule 3 rather than being read wrongly. That is the same direction.
+
+    WHAT CHANGED 2026-11-23 AND WHAT DID NOT. This is now a wrapper over
+    `read_severity_filter`, which SKIPS a term it cannot read instead of abandoning the filter.
+    PAN-LOG-008 needs that reading and PAN-LOG-003 must not have it, so rule 3 is applied here -
+    at the question that wants it - rather than inside the parse. Every answer this function
+    gave before, it gives now, with one exception, and that one was a defect: a filter whose
+    connective carried no whitespace on one side was a single unsplit term and read as its first
+    severity test alone, so `( severity eq high )or ( severity eq critical )` answered high and
+    now answers both. That is fewer false gaps on PAN-LOG-003. Nothing about rule 3 moved.
     """
-    if filter_is_unrestricted(text):
-        return set(SYSTEM_LOG_SEVERITIES)
-    parts = _CONNECTIVE.split(text.strip())
-    terms, connectives = parts[0::2], [c.lower() for c in parts[1::2]]
-    covered: list[set[str]] = []
-    for term in terms:
-        match = _SEVERITY_TERM.search(term)
-        if match is None:
-            return set()
-        found = _term_severities(match.group(1).lower(), match.group(2).lower())
-        if not found:
-            return set()
-        covered.append(found)
-    if not covered:
-        return set()
-    result = covered[0]
-    for connective, nxt in zip(connectives, covered[1:]):
-        result = (result & nxt) if connective == "and" else (result | nxt)
-    return result
+    severities, fully_read = read_severity_filter(text)
+    return severities if fully_read else set()
 
 
 # ---------------------------------------------------------------------------
@@ -1011,12 +1073,24 @@ def _appliance_values(appliance: Appliance, snapshot: Snapshot, index: _ProfileI
     config_narrows = not any(filter_is_unrestricted(_entry_filter(e)) for e in offbox_config)
 
     # PAN-LOG-008's configuration half: a System match list covering critical severity that
-    # names an email profile WHICH EXISTS.
-    email_critical = any(
-        "critical" in severities_covered(_entry_filter(entry))
-        and any(index.resolves(LogServerTarget.Kind.EMAIL, "", name)
-                for name in _members(entry.get("send-email")))
-        for entry in system_entries)
+    # names an email profile WHICH EXISTS. READ WITH `read_severity_filter` AND NOT WITH
+    # `severities_covered`, because a filter that also names its firewalls or a subtype still
+    # tests severity beside that, and this control asks whether a critical event reaches the
+    # mailbox at all. The filters that got here on a term nobody read are KEPT: only an engineer
+    # can confirm the rest of the expression, and PAN-LOG-008's arm hands them over.
+    email_critical = False
+    unread_critical_filters: list[str] = []
+    for entry in system_entries:
+        if not any(index.resolves(LogServerTarget.Kind.EMAIL, "", name)
+                   for name in _members(entry.get("send-email"))):
+            continue
+        entry_filter = _entry_filter(entry)
+        severities, filter_fully_read = read_severity_filter(entry_filter)
+        if "critical" not in severities:
+            continue
+        email_critical = True
+        if not filter_fully_read:
+            unread_critical_filters.append(entry_filter)
 
     # PAN-LOG-001: a syslog profile that a forwarding rule actually names. Both node families
     # count - a Device > Log Settings match list and a Log Forwarding profile match list.
@@ -1071,6 +1145,7 @@ def _appliance_values(appliance: Appliance, snapshot: Snapshot, index: _ProfileI
         "panorama_managed": _panorama_managed(appliance),
         "panorama_log_type_gaps": ",".join(panorama_gaps),
         "email_alerting_for_critical_system_events": email_critical,
+        "critical_email_filter_unread": " | ".join(unread_critical_filters)[:512],
         "central_store_delivery_healthy": healthy,
         "central_store_status_collected": collected,
     }
