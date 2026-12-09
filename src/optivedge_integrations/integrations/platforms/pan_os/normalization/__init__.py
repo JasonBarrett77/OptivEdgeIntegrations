@@ -122,6 +122,9 @@ from optivedge_integrations.integrations.platforms.pan_os.normalization.authenti
 from optivedge_integrations.integrations.platforms.pan_os.normalization.server_profiles import (
     normalize_server_profiles,
 )
+from optivedge_integrations.integrations.platforms.pan_os.normalization.name_coverage import (
+    normalize_name_coverage,
+)
 from optivedge_integrations.integrations.platforms.pan_os.normalization.certificate_settings import (
     normalize_certificate_settings,
 )
@@ -589,6 +592,15 @@ def normalize_appliance_password_profiles(appliance: Appliance) -> dict:
 def normalize_appliance_server_profiles(appliance: Appliance) -> dict:
     """Every AAA server profile on one appliance, in every scope, with its referrer count."""
     return normalize_server_profiles(appliance)
+
+
+def normalize_appliance_name_coverage(appliance: Appliance) -> dict:
+    """Where else each authentication object's NAME appears, as a cross-check on the referrer walk.
+
+    LAST of the authentication normalizers, because it builds its name set from the rows the
+    other three wrote. See `name_coverage` for why a delete-recommending control needs this.
+    """
+    return normalize_name_coverage(appliance)
 
 
 def normalize_appliance_admin_users(appliance: Appliance) -> dict:

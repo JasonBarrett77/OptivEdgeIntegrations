@@ -117,6 +117,7 @@ from optivedge_integrations.integrations.platforms.pan_os.normalization import (
     normalize_appliance_password_complexity,
     normalize_appliance_password_profiles,
     normalize_appliance_server_profiles,
+    normalize_appliance_name_coverage,
     normalize_appliance_interfaces,
     normalize_appliance_session_settings,
     normalize_appliance_ike_crypto_profiles,
@@ -1180,6 +1181,12 @@ APPLIANCE_OBJECT_NORMALIZERS = (
     # not the AdminUser rows, so it depends on nothing in this tuple and moving it is safe.
     ("admin role posture", normalize_appliance_admin_role_posture),
     ("server profiles", normalize_appliance_server_profiles),
+    # AFTER all three of the objects it cross-checks - authentication profiles, sequences and
+    # server profiles - and the order is REQUIRED rather than tidy: it builds its name set from
+    # the rows they wrote, so running it earlier walks the payload for an empty set and reports
+    # every appliance clean. See `name_coverage` for what the cross-check is and why a control
+    # whose remediation is DELETION needs one.
+    ("authentication name coverage", normalize_appliance_name_coverage),
     ("password profiles", normalize_appliance_password_profiles),
     ("password complexity", normalize_appliance_password_complexity),
     ("authentication settings", normalize_appliance_authentication_settings),

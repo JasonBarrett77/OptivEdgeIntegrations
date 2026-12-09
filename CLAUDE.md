@@ -61,8 +61,8 @@ The test suite runs against `./tests/settings.py` — test-only settings, not a 
 DJANGO_SETTINGS_MODULE=tests.settings python -m django test optivedge_integrations.integrations
 ```
 
-Tests live in `tests.py` and `tests_security_profiles.py`. Anything exercising migrations, other
-installed apps or a real database needs a downstream project.
+Tests live in `tests.py`, `tests_security_profiles.py` and `tests_name_coverage.py`. Anything
+exercising migrations, other installed apps or a real database needs a downstream project.
 
 ## Where a PAN-OS claim goes
 

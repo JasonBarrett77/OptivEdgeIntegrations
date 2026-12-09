@@ -24,7 +24,30 @@ from .collected import Appliance, ApplianceGroup, EnforcementPoint, ManagementSt
 
 
 class NormalizationIssue(TimestampedModel):
-    """One object that could not be normalized cleanly.
+    """One thing a normalization run could not establish about one object.
+
+    IT OPENED "one object that could not be normalized cleanly", AND THAT IS NOW TOO NARROW —
+    widened 2026-12-09. Every row written before that date was about a malformed or unreadable
+    payload entry, and a reader who assumes that of every row will misread the newest kind:
+    `pan_os/normalization/name_coverage.py` writes a row when an object's NAME appears in the
+    merged configuration at a path the referrer walk does not account for. Those objects
+    normalized perfectly — they exist downstream with every column populated — and what is
+    incomplete is OUR ACCOUNTING for who references them. The payload is fine; our reader of it
+    has a gap.
+
+    So the invariant is the first line above and not the stronger one it replaced: a row says a
+    run could not establish something, and `disposition` is what separates "the object is not
+    there" from "the object is there and something about it is unverified". The second case was
+    already the commoner one — `management_tls.py` and `server_profiles.py` both wrote
+    `warning`/`kept` before this — so the opening line had been describing a subset of its own
+    rows for some time.
+
+    THE DISTINCTION MATTERS BECAUSE THE REMEDIATION DIFFERS COMPLETELY. A malformed entry is the
+    customer's payload, or a reader that cannot parse it. A reference-accounting gap is fixed in
+    THIS repository, by extending a referrer key set, and the row then disappears on the next
+    renormalization of that appliance — which works only because these rows are replaced per
+    owner rather than accumulated. `source` is what tells a consumer which kind of row it holds;
+    see `name_coverage.COVERAGE_SOURCE`, which is also the clause the assessment control uses.
 
     Owned the same way the objects themselves are, so a run can replace an owner's issues
     in the same pass that replaces its objects and neither can go stale relative to the
