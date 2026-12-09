@@ -183,6 +183,19 @@ class NameCoverageTests(TestCase):
         })
         self.assertEqual(self._issues(), [])
 
+    def test_a_leaf_that_appears_twice_is_read_as_two_values(self):
+        """A repeated leaf arrives as a BARE LIST of strings, and `scalar_value` of a list
+        returns the list's repr - the same shape of blind spot `_referenced_names` has for a
+        template-pushed member, which is the one this check must not inherit."""
+        self._normalize(shared={
+            "authentication-profile": {"entry": [{"@name": PROFILE}]},
+            "some-future-feature": {"login-profile": [PROFILE, "other"]},
+        })
+        issues = self._issues()
+        self.assertEqual(len(issues), 1)
+        self.assertEqual(issues[0].raw_entry["unaccounted_paths"],
+                         ["/shared/some-future-feature/login-profile"])
+
     def test_an_unexpected_leaf_holding_the_name_is_reported(self):
         """The general case, and the counterpart to the suppression above: a key nothing in the
         referrer set knows about, carrying the name as its value."""

@@ -173,6 +173,17 @@ def name_paths(node: Any, names: set[str], path: str = "",
         found = {}
     if isinstance(node, list):
         for item in node:
+            # A SCALAR ITEM IS READ HERE AND NOWHERE ELSE. `xmltodict` turns a leaf that appears
+            # TWICE under one parent into a bare list of strings - `{"authentication-profile":
+            # ["a", "b"]}` - and `scalar_value` of a list returns the list's REPR, which is the
+            # same shape of blind spot `_referenced_names` has for a template-pushed member. This
+            # walk must not inherit it. The path is the parent key's, because that is the leaf
+            # that repeated; `find_references` reports a repeated leaf at its key too, so the two
+            # still subtract.
+            if not isinstance(item, (dict, list)):
+                text, _raw_key, _raw_value = scalar_value(item)
+                _record(found, names, text, path)
+                continue
             name_paths(item, names, path, found)
         return found
     if not isinstance(node, dict):
