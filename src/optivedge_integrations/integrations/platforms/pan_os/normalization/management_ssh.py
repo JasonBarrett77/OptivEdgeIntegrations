@@ -20,7 +20,8 @@ from optivedge_integrations.integrations.platforms.pan_os.normalization.common i
     Implicit,
     offer_below_preferred,
     parse_integer_field,
-    parse_text_field, classify_prov_type, provenance_raw_key, provenance_value, ensure_list, iter_member_values, scalar_value)
+    parse_text_field, classify_prov_type, provenance_raw_key, provenance_value, ensure_list,
+    member_names, scalar_value)
 from optivedge_integrations.integrations.platforms.pan_os.normalization.device_configuration import (
     device_entry_from_snapshot, latest_merged_snapshot)
 
@@ -77,8 +78,14 @@ def _release(appliance: Appliance) -> str:
 
 
 def _members(node: Any) -> list[str]:
-    members = node.get("member") if isinstance(node, dict) else None
-    return [str(v).strip() for v, _prov in iter_member_values(members) if str(v).strip()]
+    """The member names under a cipher, MAC or kex container.
+
+    PASSES THE CONTAINER. It used to pass the raw member list, which reached
+    `iter_member_values`' bare-list branch and answered with each member's dict repr for a
+    template-pushed list - so a pushed `ciphers` list graded as holding no algorithm anybody
+    named. Measured and fixed 2026-12-10.
+    """
+    return member_names(node)
 
 
 def _host_key(profile: dict[str, Any]) -> tuple[str, int, Any, str | None]:

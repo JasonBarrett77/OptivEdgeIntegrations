@@ -46,13 +46,23 @@ THREE THINGS IT DELIBERATELY DOES NOT DO.
     no reader of its own    Every value here is read through `common.scalar_value` and
                             `common.iter_member_values`. THIS IS THE MOST IMPORTANT LINE IN THE
                             MODULE. A hand-rolled reader would inherit the exact blind spot this
-                            check exists to catch: `authentication._referenced_names` calls
-                            `str(m)` on each member of a member list, so a member pushed from a
-                            Panorama template - `{"#text": "oep-prof-ldap", "@loc": "tpl-core"}`
-                            - is filed under the dict's repr and the profile reports
-                            `referrer_count = 0` while a sequence names it. Verified 2026-12-09
-                            by running `find_references` over both member shapes. A check that
-                            read members the same way would report that payload CLEAN.
+                            check exists to catch. The instance it was written against:
+                            `authentication._referenced_names` called `str(m)` on each member
+                            of a member list, so a member pushed from a Panorama template -
+                            `{"#text": "oep-prof-ldap", "@loc": "tpl-core"}` - was filed under
+                            the dict's repr and the profile reported `referrer_count = 0` while
+                            a sequence named it. Verified 2026-12-09 by running
+                            `find_references` over both member shapes. A check that read
+                            members the same way would have reported that payload CLEAN.
+
+                            THAT ONE IS FIXED - P641a, 2026-12-10, across all fourteen readers
+                            of the member shape - and the line still stands, for two reasons.
+                            The argument was never about that defect: it is that a cross-check
+                            sharing a reader with the thing it checks cannot find a reading
+                            fault. And `tests.py::MemberReaderBoundaryTests` now fences the raw
+                            `member` key out of every normalization module but `common.py`, so
+                            a hand-rolled reader here fails the suite rather than quietly
+                            reporting clean.
 """
 
 from __future__ import annotations

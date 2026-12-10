@@ -103,6 +103,7 @@ from optivedge_integrations.integrations.platforms.pan_os.normalization.common i
     choice_child,
     ensure_list,
     entry_container,
+    member_names,
     merged_shared,
     parse_text_field,
     parse_yes_no_field,
@@ -319,8 +320,11 @@ def _upgrade_posture(configs: list[dict[str, Any]]) -> str:
         if str(setting.get("@name") or "") != CLIENT_UPGRADE_SETTING:
             continue
         value = setting.get("value")
-        members = [str(m) for m in ensure_list(
-            value.get("member") if isinstance(value, dict) else value) if m is not None]
+        # `member_names` TAKES THE CONTAINER and handles the dict, the bare list and the bare
+        # scalar, which is what the three-way expression here was doing by hand - minus the
+        # provenance-decorated member, which it read as the dict's repr and then truncated to
+        # 32 characters into the posture column.
+        members = member_names(value)
         if not members:
             return POSTURE_NOT_SET
         if len(members) > 1:
@@ -909,8 +913,10 @@ def _member_list(node: Any) -> list[str] | None:
     if node is None:
         return None
     if isinstance(node, dict):
-        members = [str(m).strip() for m in ensure_list(node.get("member")) if m is not None]
-        return [m for m in members if m]
+        # THE ABSENCE IS STILL ANSWERED ABOVE, which is what this reader exists for: `None` for
+        # a node that is not there, `[]` for one that is there and empty. `member_names` only
+        # replaces the member read inside the present case.
+        return member_names(node)
     return [str(node).strip()] if str(node).strip() else []
 
 

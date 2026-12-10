@@ -46,6 +46,7 @@ from optivedge_integrations.integrations.platforms.pan_os.normalization.common i
     Implicit,
     ensure_list,
     entry_provenance_record,
+    member_names,
     merged_vsys_entry,
     parse_yes_no_field,
     scalar_value,
@@ -141,11 +142,12 @@ def _members(node: Any) -> list[str]:
     """The `member` values under a node, de-duplicated, order preserved."""
     if not isinstance(node, dict):
         return []
+    # `member_names` does the reading; the de-duplication is this function's own contract and
+    # stays here. Order is preserved because `member_names` preserves it.
     seen: set[str] = set()
     values = []
-    for member in ensure_list(node.get("member")):
-        text = _text(member)
-        if text and text not in seen:
+    for text in member_names(node):
+        if text not in seen:
             seen.add(text)
             values.append(text)
     return values

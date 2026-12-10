@@ -40,6 +40,7 @@ from optivedge_integrations.integrations.platforms.pan_os.normalization.common i
     choice_child,
     classify_prov_type,
     ensure_list,
+    member_names,
     parse_text_field,
     parse_yes_no_field,
     provenance_raw_key,
@@ -207,9 +208,7 @@ def _link_groups(link_monitoring: Any) -> tuple[list[str], int]:
         if name:
             names.append(name)
         interfaces = entry.get("interface")
-        members = [str(m).strip() for m in ensure_list(
-            interfaces.get("member") if isinstance(interfaces, dict) else interfaces)
-            if str(m).strip()]
+        members = member_names(interfaces)
         if members:
             populated += 1
     return names, populated
@@ -234,9 +233,7 @@ def _path_groups_populated(path_monitoring: Any) -> int:
             if not isinstance(entry, dict):
                 continue
             destinations = entry.get("destination-ip")
-            members = [str(m).strip() for m in ensure_list(
-                destinations.get("member") if isinstance(destinations, dict) else destinations)
-                if str(m).strip()]
+            members = member_names(destinations)
             if members:
                 populated += 1
     return populated

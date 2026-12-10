@@ -19592,8 +19592,9 @@ class DeviceServicesAbsentHostnameTests(TestCase):
     def test_a_template_pushed_suffix_member_is_read_as_a_name_and_not_a_dict(self):
         """THE DEFECT CLASS THIS FIXTURE EXISTS FOR. `domain-name/member` arrives as
         `[{"@ptpl": ..., "#text": "oep.corp.local"}]`, and `str()` on that member yields the
-        dict's repr - the live bug in `authentication.py::_referenced_names` that PAN-COV-003
-        was built to catch. The suffix list is read through `iter_member_values`."""
+        dict's repr - the defect `authentication.py::_referenced_names` carried until P641a
+        fixed all fourteen readers of the shape on 2026-12-10, and the one PAN-COV-003 was
+        built to catch. The suffix list is read through `iter_member_values`."""
         appliance = self._normalize_pan_fw_201_dns(
             "SERIAL-SVC-SFX", "svc-dns-suffix",
             dns_setting=self._PAN_FW_201_DNS_SETTING, proxy=self._PAN_FW_201_DNS_PROXY)
@@ -22958,3 +22959,223 @@ class SessionSettingsDosColumnTests(_NetworkHardeningBase):
             self._merged(deviceconfig=shape)
             _nh_session(self.appliance)
             self.assertTrue(_NhSession.objects.get().tcp_reject_non_syn, shape)
+
+
+# ===========================================================================================
+# P641 - the provenance-decorated member, fixed at every reader and fenced by a scanner.
+# ===========================================================================================
+
+_P641_PUSHED_CONTAINER = {
+    "@loc": "tpl-core",
+    "member": [{"#text": "oep-one", "@loc": "tpl-core"},
+               {"#text": "oep-two", "@ptpl": "ptpl-core"}],
+}
+_P641_LOCAL_CONTAINER = {"member": ["oep-one", "oep-two"]}
+
+
+class MemberReaderDecoratedShapeTests(TestCase):
+    """ONE PUSHED MEMBER THROUGH EVERY READER THAT TOUCHES A MEMBER LIST.
+
+    A locally-defined member is a plain string; one pushed from a Panorama template arrives
+    carrying its provenance beside the text - `{"#text": "oep-one", "@loc": "tpl-core"}` - and
+    `str()` on that yields the DICT'S REPR. Twelve readers hand-rolled some form of `str(m)`
+    over `node.get("member")`; two more passed the member LIST to `iter_member_values` and so
+    reached its bare-list branch, which did the same thing.
+
+    MEASURED CONSEQUENCES, 2026-12-09 and 2026-12-10, each a wrong client-facing answer:
+      - PAN-AUTH-025 recommended DELETING an authentication profile that is named in a
+        template-pushed authentication sequence, because the reference was filed under the
+        repr and the profile's `referrer_count` stayed 0. Found in a client environment.
+      - The sequence's own `member_names` column named the repr rather than the profile, so
+        the page a reader would check to disprove the finding agreed with it.
+      - PAN-AAA-010 did not fire on a profile whose pushed `allow-list` holds `all`: the repr
+        is neither "all" nor empty, so the control classified it as a NARROWED list. A
+        silent miss, with nothing on any surface to notice.
+      - PAN-SSH-001 through 003 graded a pushed cipher, MAC or kex list as naming no
+        algorithm anybody recognizes.
+
+    Each test below is ONE READER. The assertion is the same every time - the pushed list and
+    the local list must read alike - because that equality is the whole defect.
+    """
+
+    def test_the_shared_reader_reads_a_pushed_member(self):
+        from optivedge_integrations.integrations.platforms.pan_os.normalization.common import (
+            member_names)
+        self.assertEqual(member_names(_P641_PUSHED_CONTAINER), ["oep-one", "oep-two"])
+        self.assertEqual(member_names(_P641_LOCAL_CONTAINER), ["oep-one", "oep-two"])
+
+    def test_a_bare_member_list_reads_the_same_as_its_container(self):
+        """THE TRAP THAT CAUGHT TWO CALLERS. `iter_member_values` was provenance-aware only
+        when handed the CONTAINER; handed `node.get("member")` it fell to `str(m)`."""
+        from optivedge_integrations.integrations.platforms.pan_os.normalization.common import (
+            iter_member_values)
+        self.assertEqual(iter_member_values(_P641_PUSHED_CONTAINER["member"]),
+                         [("oep-one", "tpl-core"), ("oep-two", "ptpl-core")])
+
+    def test_a_decorated_scalar_holds_no_members_and_the_reader_says_so(self):
+        """NOT A MEMBER LIST. A node carrying `#text` and a provenance key is a SCALAR LEAF,
+        and `scalar_value` is its reader; this one answers "no members", which is the honest
+        answer and is pinned here so nobody "fixes" it into reading the text as a member."""
+        from optivedge_integrations.integrations.platforms.pan_os.normalization.common import (
+            iter_member_values, member_names, scalar_value)
+        leaf = {"#text": "oep-one", "@loc": "tpl-core"}
+        self.assertEqual(iter_member_values(leaf), [])
+        self.assertEqual(member_names(leaf), [])
+        self.assertEqual(scalar_value(leaf)[0], "oep-one")
+
+    def test_an_authentication_profiles_mfa_factor_list(self):
+        from optivedge_integrations.integrations.platforms.pan_os.normalization import (
+            authentication as mod)
+        self.assertEqual(
+            mod.member_names(_P641_PUSHED_CONTAINER), mod.member_names(_P641_LOCAL_CONTAINER))
+
+    def test_a_pushed_allow_list_holding_all_is_still_read_as_all(self):
+        """PAN-AAA-010's QUIET MISS. `allow_is_all` compares each member against "all"; the
+        repr matched nothing, and the list was non-empty, so the profile was graded NARROWED."""
+        from optivedge_integrations.integrations.platforms.pan_os.normalization.common import (
+            member_names)
+        pushed = {"@loc": "tpl-core", "member": [{"#text": "all", "@loc": "tpl-core"}]}
+        self.assertTrue(any(a.strip().lower() == "all" for a in member_names(pushed)))
+
+    def test_the_referrer_walk_files_a_pushed_member_under_its_name(self):
+        """THE LIVE FALSE POSITIVE. PAN-AUTH-025's remediation is deletion."""
+        from optivedge_integrations.integrations.platforms.pan_os.normalization import (
+            authentication as mod)
+        found = mod.find_references(
+            {"authentication-sequence": {"entry": [
+                {"@name": "seq1", "authentication-profiles": _P641_PUSHED_CONTAINER}]}},
+            keys=("authentication-profiles",))
+        self.assertEqual(sorted(name for _vsys, name, _where in found), ["oep-one", "oep-two"])
+
+    def test_an_authentication_sequences_profile_list(self):
+        from optivedge_integrations.integrations.platforms.pan_os.normalization import (
+            authentication_sequences as mod)
+        self.assertEqual(
+            mod._member_names({"authentication-profiles": _P641_PUSHED_CONTAINER}),
+            ["oep-one", "oep-two"])
+
+    def test_a_management_ssh_algorithm_list(self):
+        from optivedge_integrations.integrations.platforms.pan_os.normalization import (
+            management_ssh as mod)
+        self.assertEqual(mod._members(_P641_PUSHED_CONTAINER), ["oep-one", "oep-two"])
+
+    def test_a_globalprotect_member_list_keeps_absence_and_emptiness_apart(self):
+        """The one reader whose THREE-WAY answer had to survive: None for an absent node, []
+        for one present and empty, the names for one populated."""
+        from optivedge_integrations.integrations.platforms.pan_os.normalization import (
+            globalprotect as mod)
+        self.assertIsNone(mod._member_list(None))
+        self.assertEqual(mod._member_list({}), [])
+        self.assertEqual(mod._member_list(_P641_PUSHED_CONTAINER), ["oep-one", "oep-two"])
+
+    def test_a_globalprotect_posture_setting_is_not_a_truncated_repr(self):
+        from optivedge_integrations.integrations.platforms.pan_os.normalization import (
+            globalprotect as mod)
+        single = {"@loc": "tpl-core", "member": [{"#text": "yes", "@loc": "tpl-core"}]}
+        self.assertEqual(mod.member_names(single), ["yes"])
+
+    def test_the_high_availability_member_readers(self):
+        from optivedge_integrations.integrations.platforms.pan_os.normalization import (
+            high_availability as mod)
+        self.assertEqual(mod.member_names(_P641_PUSHED_CONTAINER), ["oep-one", "oep-two"])
+        self.assertEqual(mod.member_names(None), [])
+
+    def test_a_service_group_members_list(self):
+        from optivedge_integrations.integrations.platforms.pan_os.normalization import (
+            security_policy as mod)
+        self.assertEqual(mod.member_names(_P641_PUSHED_CONTAINER), ["oep-one", "oep-two"])
+
+    def test_a_pushed_non_recurring_schedule_window(self):
+        from optivedge_integrations.integrations.platforms.pan_os.normalization import (
+            security_policy as mod)
+        pushed = {"@loc": "tpl-core",
+                  "member": [{"#text": "2026/01/01@00:00-2026/01/02@00:00", "@loc": "tpl-core"}]}
+        self.assertEqual(mod.member_names(pushed), ["2026/01/01@00:00-2026/01/02@00:00"])
+
+    def test_a_wildfire_exclusion_member_list(self):
+        from optivedge_integrations.integrations.platforms.pan_os.normalization import (
+            wildfire_settings as mod)
+        self.assertEqual(mod.member_names(_P641_PUSHED_CONTAINER), ["oep-one", "oep-two"])
+
+    def test_a_zone_member_list_still_de_duplicates_and_keeps_order(self):
+        from optivedge_integrations.integrations.platforms.pan_os.normalization import (
+            zones as mod)
+        pushed = {"@loc": "tpl-core", "member": [
+            {"#text": "ethernet1/2", "@loc": "tpl-core"},
+            {"#text": "ethernet1/1", "@loc": "tpl-core"},
+            {"#text": "ethernet1/2", "@loc": "tpl-core"}]}
+        self.assertEqual(mod._members(pushed), ["ethernet1/2", "ethernet1/1"])
+
+    def test_a_content_update_device_member_list(self):
+        from optivedge_integrations.integrations.platforms.pan_os.normalization import (
+            content_updates as mod)
+        self.assertEqual(sorted(set(mod.member_names(_P641_PUSHED_CONTAINER))),
+                         ["oep-one", "oep-two"])
+
+    def test_the_admin_user_reader_was_already_correct_and_still_is(self):
+        """It passed the CONTAINER all along, so it never carried the defect. Asserted so a
+        later tidy-up cannot quietly change what PAN-AAA-019 and 022 read."""
+        from optivedge_integrations.integrations.platforms.pan_os.normalization import (
+            admin_users as mod)
+        self.assertEqual(mod._member_names(_P641_PUSHED_CONTAINER), ["oep-one", "oep-two"])
+
+
+class MemberReaderBoundaryTests(TestCase):
+    """ONE READER FOR THE MEMBER SHAPE, ENFORCED - so there is no thirteenth.
+
+    The defect of 2026-12-09 was not that any one reader was wrong; it was that FOURTEEN
+    readers existed for one wire shape and `common.py`'s was the only complete one. A new
+    hand-rolled read fails here rather than reaching a client as a deletion recommendation.
+
+    WHAT IS BANNED: reaching into the raw `member` key from a normalization module. Without
+    the raw list in hand there is nothing to hand-roll over, which makes this cheap to enforce
+    and hard to work around by accident.
+
+    WHAT IS NOT BANNED, deliberately: asking WHETHER a node holds a member list, which several
+    walks legitimately do (`url_filtering`, `name_coverage`, `authentication`); and a thin
+    module-local wrapper that delegates to `iter_member_values` or `member_names`, which is
+    what `admin_users._member_names` is.
+
+    OUT OF SCOPE: `platforms/pan_os/collectors/`. Those parse operational `show` replies,
+    which carry no `@loc` or `@ptpl` at all - provenance is a CONFIGURATION decoration. If a
+    collector is ever pointed at a config read, it belongs in this fence.
+    """
+
+    #: Modules allowed to read the raw member key, with the reason.
+    EXEMPT = {
+        "common.py": "where `iter_member_values` and `member_names` are defined",
+    }
+
+    def test_no_normalization_module_reads_the_raw_member_key(self):
+        import re
+        from pathlib import Path
+        from optivedge_integrations.integrations.platforms.pan_os import normalization
+        root = Path(normalization.__file__).parent
+        # A read of the key, not a membership test and not a dict literal that BUILDS one.
+        pattern = re.compile(r'\.get\(\s*["\']member["\']\s*\)|\[\s*["\']member["\']\s*\]')
+        offenders = {}
+        for path in sorted(root.glob("*.py")):
+            if path.name in self.EXEMPT:
+                continue
+            hits = []
+            for lineno, line in enumerate(path.read_text().splitlines(), 1):
+                stripped = line.strip()
+                if stripped.startswith("#"):          # a comment recording the old shape
+                    continue
+                if pattern.search(line):
+                    hits.append(f"{lineno}: {stripped}")
+            if hits:
+                offenders[path.name] = hits
+        self.assertEqual(
+            offenders, {},
+            "Read member lists through `common.py::member_names` (or `iter_member_values` "
+            "when you need each member's provenance). A hand-rolled read works on a locally "
+            "defined member and returns the dict's repr for one pushed from a template - see "
+            "MemberReaderDecoratedShapeTests for the four client-facing answers that got.")
+
+    def test_the_exemption_list_names_only_modules_that_exist(self):
+        from pathlib import Path
+        from optivedge_integrations.integrations.platforms.pan_os import normalization
+        root = Path(normalization.__file__).parent
+        for name in self.EXEMPT:
+            self.assertTrue((root / name).exists(), name)

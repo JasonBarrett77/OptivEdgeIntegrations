@@ -54,6 +54,7 @@ from optivedge_integrations.integrations.platforms.pan_os.collectors.rule_hit_co
 from optivedge_integrations.integrations.platforms.pan_os.normalization.common import (
     Implicit,
     ensure_list,
+    member_names,
     merged_shared,
     merged_vsys_entry,
     parse_yes_no_field,
@@ -316,11 +317,14 @@ def resolve_service_ports(members: list[str],
         if group is None:
             return False
         member_node = group.get("members")
-        member_names = [str(v).strip() for v in ensure_list(
-            member_node.get("member") if isinstance(member_node, dict) else None)]
-        if not member_names:
+        # RENAMED FROM `member_names` so the local does not shadow the shared reader it now
+        # calls. The `isinstance` guard is kept: a `members` node that is not a dict read as no
+        # members before and still does.
+        group_members = (member_names(member_node)
+                         if isinstance(member_node, dict) else [])
+        if not group_members:
             return False
-        return all(walk(member) for member in member_names if member)
+        return all(walk(member) for member in group_members)
 
     if not members:
         return None
@@ -397,7 +401,7 @@ def schedule_verdict(name: str, schedules: dict[str, dict],
     non_recurring = schedule_type.get("non-recurring")
     if not isinstance(non_recurring, dict):
         return "", None
-    windows = [str(v).strip() for v in ensure_list(non_recurring.get("member"))]
+    windows = member_names(non_recurring)
     latest_end: datetime | None = None
     for window in windows:
         _, _, end = window.partition("-")

@@ -18,7 +18,7 @@ from optivedge_integrations.integrations.platforms.pan_os.normalization.certific
     scoped_entries, write_scoped_objects)
 from optivedge_integrations.integrations.platforms.pan_os.normalization.common import (
     Implicit,
-    iter_member_values, parse_yes_no_field)
+    member_names, parse_yes_no_field)
 from optivedge_integrations.integrations.platforms.pan_os.normalization.device_configuration import (
     latest_merged_snapshot)
 
@@ -31,9 +31,12 @@ CONTRACT_NODE = "payload contract, authentication-sequence"
 
 def _member_names(entry: dict[str, Any]) -> list[str]:
     """`authentication-profiles/member`, in order - a MEMBER LIST, not a leaf."""
-    node = entry.get("authentication-profiles")
-    members = node.get("member") if isinstance(node, dict) else None
-    return [str(v).strip() for v, _prov in iter_member_values(members) if str(v).strip()]
+    # THE CONTAINER, not `node.get("member")`. Passing the member list reached
+    # `iter_member_values`' bare-list branch, which answered with each member's DICT REPR for a
+    # TEMPLATE-PUSHED sequence - so this column named `{'#text': 'oep-prof-ldap', '@loc':
+    # 'tpl-core'}` instead of the profile, and PAN-AUTH-025's referrer walk filed its reference
+    # under that same unmatchable string. Measured and fixed 2026-12-10.
+    return member_names(entry.get("authentication-profiles"))
 
 
 def _methods_by_name(appliance: Appliance) -> dict[tuple[str, str], str]:

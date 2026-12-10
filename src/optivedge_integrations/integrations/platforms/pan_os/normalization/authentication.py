@@ -22,7 +22,8 @@ from optivedge_integrations.integrations.models import (
     Appliance, AuthenticationProfile)
 from optivedge_integrations.integrations.platforms.pan_os.normalization.common import (
     Implicit,
-    ensure_list, parse_integer_field, parse_yes_no_field, scalar_value, parse_text_field)
+    member_names, parse_integer_field, parse_yes_no_field, scalar_value,
+    parse_text_field)
 from optivedge_integrations.integrations.platforms.pan_os.normalization.certificates import (
     scoped_entries, write_scoped_objects)
 # NOT normalization.snapshots, which has a function of the SAME NAME taking an
@@ -133,10 +134,15 @@ def _profile_fields(entry: dict[str, Any]) -> tuple[dict[str, Any], list]:
     signing_cert, signing_rk, signing_rv = parse_text_field(
         saml.get("request-signing-certificate"), implicit=NOT_ASSUMED_SAML_REFERENCE)
 
-    factors = [str(f) for f in ensure_list((mfa.get("factors") or {}).get("member"))
-               if f is not None] if isinstance(mfa.get("factors"), dict) else []
-    allow = [str(a) for a in ensure_list((entry.get("allow-list") or {}).get("member"))
-             if a is not None] if isinstance(entry.get("allow-list"), dict) else []
+    # BOTH THROUGH THE SHARED READER. Each was `str(f)` over `.get("member")`, which reads a
+    # template-pushed member as the dict's repr - see `common.py::member_names`. The allow-list
+    # one fails SILENTLY: a pushed list holding `all` is then neither "all" nor empty, so
+    # PAN-AAA-010 does not fire on a profile that admits every user in the directory. The
+    # `isinstance` guards are kept so a non-dict node still reads as no members, which is what
+    # these two did before.
+    factors = member_names(mfa.get("factors")) if isinstance(mfa.get("factors"), dict) else []
+    allow = (member_names(entry.get("allow-list"))
+             if isinstance(entry.get("allow-list"), dict) else [])
     allow_is_all = any(a.strip().lower() == "all" for a in allow)
     # PAN-AAA-010's grading. The three states do not order, so this is a classification and not
     # a comparison - and EMPTY has to be placed explicitly rather than falling out of a
@@ -225,9 +231,12 @@ def _referenced_names(value: Any) -> list[tuple[str, str]]:
     if text:
         return [(text, "")]
     if isinstance(value, dict) and "member" in value:
-        members = value["member"]
-        members = members if isinstance(members, list) else [members]
-        return [(str(m).strip(), "/member") for m in members if str(m).strip()]
+        # THE LIVE FALSE POSITIVE WAS HERE. `str(m)` filed a template-pushed member under the
+        # dict's repr, so a profile referenced only through a pushed authentication sequence
+        # reported no referrer at all and PAN-AUTH-025 - whose remediation is DELETION - fired
+        # on it. Found in a client environment, 2026-12-09; invisible on the lab because
+        # pan-fw-111's sequences are defined locally and their members are plain strings.
+        return [(name, "/member") for name in member_names(value)]
     return []
 
 

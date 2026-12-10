@@ -429,13 +429,64 @@ def iter_member_values(node: Any) -> list[tuple[str, str]]:
         return values
 
     if isinstance(node, list):
-        return [(str(m), "") for m in node]
+        # A BARE MEMBER LIST, not the container. This branch used to be `str(m)`, which is the
+        # very defect this function exists to prevent: handed `[{"#text": "p1", "@loc": "tpl"}]`
+        # - what `node.get("member")` returns for a template-pushed list - it answered with the
+        # DICT'S REPR. MEASURED 2026-12-10: two callers passed the member list rather than the
+        # container and both misread every pushed member - `authentication_sequences`, whose
+        # column names which profiles a sequence holds, and `management_ssh`, whose columns name
+        # the ciphers, MACs and kex algorithms PAN-SSH-001 through 003 grade. The two callers
+        # were corrected to pass the container, and this branch was made provenance-aware too,
+        # so the next caller that passes a list cannot resurrect the defect.
+        values = []
+        for member in node:
+            if isinstance(member, dict):
+                prov = ""
+                for key in _PROVENANCE_KEYS:
+                    if key in member:
+                        prov = str(member[key] or "")
+                        break
+                values.append((str(member.get("#text") or ""), prov))
+            else:
+                values.append((str(member), ""))
+        return values
     return [(str(node), "")]
 
 
 def member_values(node: Any) -> list[tuple[str, str]]:
     """Alias for iter_member_values — used by address normalizer."""
     return iter_member_values(node)
+
+
+def member_names(node: Any) -> list[str]:
+    """Every member's NAME in a PAN-OS member list: stripped, with empties dropped.
+
+    THE READER A WALK WANTS, and the one nine sites hand-rolled instead. Each of them did some
+    form of `str(m)` over `node.get("member")`, which is correct for a LOCALLY DEFINED member -
+    a plain string - and wrong for one pushed from a Panorama template, which arrives carrying
+    its provenance beside the text:
+
+        {"#text": "oep-prof-ldap", "@loc": "tpl-core"}
+
+    `str()` on that yields the DICT'S REPR, so the name is read as
+    `{'#text': 'oep-prof-ldap', '@loc': 'tpl-core'}` and every comparison against it fails.
+    MEASURED CONSEQUENCES, 2026-12-09: a profile referenced only through a template-pushed
+    authentication sequence reported `referrer_count = 0` and PAN-AUTH-025 recommended DELETING
+    it; and a template-pushed `allow-list` holding `all` matched neither "all" nor empty, so
+    PAN-AAA-010 did not fire on a profile admitting every user in the directory - a failure with
+    no symptom at all.
+
+    IT IS ONE TRAVERSAL AND NOT A SECOND ONE. This delegates to `iter_member_values` rather than
+    walking the node again, because two readers of one shape is exactly how the defect arose:
+    `iter_member_values` always handled the decorated member and the hand-rolled copies did not.
+    `tests.py::MemberReaderBoundaryTests` fails on a new hand-rolled read outside this module.
+
+    EMPTY MEMBERS ARE DROPPED UNIFORMLY. Six of the nine sites already filtered on
+    `str(m).strip()`; the other three filtered only `None`, and an empty member is not a name
+    any of them could use - the allow-list sites compare against "all", the HA sites only ask
+    whether the list is populated, and a schedule window parses to nothing.
+    """
+    return [value.strip() for value, _prov in iter_member_values(node) if value.strip()]
 
 
 # ---------------------------------------------------------------------------

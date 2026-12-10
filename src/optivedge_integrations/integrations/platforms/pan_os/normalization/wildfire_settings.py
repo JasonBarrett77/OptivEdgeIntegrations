@@ -29,6 +29,7 @@ from optivedge_integrations.integrations.platforms.pan_os.normalization.common i
     Implicit,
     classify_prov_type,
     ensure_list,
+    member_names,
     parse_yes_no_field,
     provenance_raw_key,
     provenance_value,
@@ -118,7 +119,11 @@ def exclusions(node: dict, key: str) -> list[str]:
     container = node.get(key)
     if not isinstance(container, dict):
         return []
-    names = {_text(member) for member in ensure_list(container.get("member")) if _text(member)}
+    # Through the shared reader rather than this module's `_text` over the raw member list.
+    # `_text` DID handle the decorated member correctly; it is replaced because a second reader
+    # of one shape is how the defect of 2026-12-09 arose, and `MemberReaderBoundaryTests` now
+    # refuses a hand-rolled one here.
+    names = set(member_names(container))
     names |= {child for child, value in container.items()
               if child.startswith("exclude-") and _text(value) == "yes"}
     return sorted(names)

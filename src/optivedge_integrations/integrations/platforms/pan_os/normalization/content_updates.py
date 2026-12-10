@@ -61,6 +61,7 @@ from optivedge_integrations.integrations.platforms.pan_os.collectors.content_upd
 from optivedge_integrations.integrations.platforms.pan_os.normalization.common import (
     Implicit,
     ensure_list,
+    member_names,
     parse_integer_field,
     scalar_value,
 )
@@ -303,8 +304,7 @@ def _station_entry(entry: dict) -> dict:
     # folded into either.
     action = next(iter(action_node), "")
     installing = _as_dict(action_node.get(ACTION_DOWNLOAD_AND_INSTALL))
-    members = ensure_list(_as_dict(installing.get("devices")).get("member"))
-    devices = sorted({text for text, _, _ in (scalar_value(m) for m in members) if text})
+    devices = sorted(set(member_names(_as_dict(installing.get("devices")))))
     name, _, _ = scalar_value(entry.get("@name"))
     return {
         "name": name,

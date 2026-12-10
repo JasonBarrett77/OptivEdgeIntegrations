@@ -4,18 +4,32 @@ A THIRD TEST MODULE, beside `tests.py` and `tests_security_profiles.py`, for the
 second one exists: this subject's tests are about one small module and about a defect in another
 that they must NOT fix, and that argument reads badly buried at line 9,000 of a 20,000-line file.
 
-THE CENTRAL TEST HERE PROVES A BUG IS STILL PRESENT. `authentication._referenced_names` calls
-`str(m)` on each member of a member list, so a member pushed from a Panorama template arrives as
-`{"#text": "oep-prof-ldap", "@loc": "tpl-core"}` and is filed under the dict's repr. The profile
-then reports `referrer_count = 0` while an authentication sequence names it, and PAN-AUTH-025's
-remediation is "delete the profile". That reader is deliberately left alone - Jason is fixing it
-separately, 2026-12-09 - because it is the live instance the coverage check was built to detect,
-and a test that demonstrates the detection needs the defect in place to detect.
+THE CENTRAL TEST HERE USED TO PROVE A BUG WAS STILL PRESENT, and the bug is now fixed.
+`authentication._referenced_names` called `str(m)` on each member of a member list, so a member
+pushed from a Panorama template arrived as `{"#text": "oep-prof-ldap", "@loc": "tpl-core"}` and
+was filed under the dict's repr; the profile then reported `referrer_count = 0` while an
+authentication sequence named it, and PAN-AUTH-025's remediation is "delete the profile". The
+reader was left alone on purpose so that the coverage check could be proved against a live
+instance. Jason took the fix on 2026-12-10 (P641a) and it covers all fourteen readers of the
+member shape, so there is no shape the reader still gets wrong to swap in.
 
-So `test_a_template_pushed_sequence_member_is_reported` asserts BOTH halves: the under-count is
-still there, and the coverage row names the path that explains it. If someone fixes the reader,
-the first assertion fails and this docstring is the note saying what to do about it - replace the
-payload with a shape the reader still gets wrong, or retire the assertion and keep the rest.
+So this module took the SECOND of the two courses its own note offered - "retire the assertion
+and keep the rest". Three tests changed:
+
+  - `test_a_template_pushed_sequence_member_is_reported` became
+    `test_a_template_pushed_sequence_member_is_now_fully_accounted_for`. It asserts the
+    OPPOSITE of what it used to: the pushed member resolves, the profile reports its referrer,
+    and NO coverage row is raised. It is now a regression test for the fix, and it fails if
+    either reader regresses - which is the same protection, pointed the other way.
+  - `test_the_rows_are_replaced_rather_than_accumulated` and
+    `test_it_changes_no_column_any_control_reads` moved to the unaccounted-leaf fixture that
+    `test_an_unexpected_leaf_holding_the_name_is_reported` already uses, because a fixture that
+    no longer fires would have left both of them passing vacuously.
+
+THE CHECK'S CONTRACT NEVER DEPENDED ON THAT BUG, which is why this was a fixture swap and not a
+redesign: it reports a name appearing where the referrer walk does not look, whatever the reason
+it does not look there. `some-future-feature/login-profile` - a key no referrer set knows -
+exercises exactly that, and does not have to be wrong about anything to do it.
 """
 
 from __future__ import annotations
@@ -74,6 +88,20 @@ class NameCoverageTests(TestCase):
             appliance=self.appliance, source=COVERAGE_SOURCE).order_by("kind", "name"))
 
     @staticmethod
+    def _unaccounted_leaf():
+        """A profile named under a key NO referrer set knows about.
+
+        The fixture for every test here that needs a coverage row to exist. It fires for the
+        check's actual reason - a name at a path the referrer walk does not visit - rather than
+        because some reader is wrong, so it keeps firing after a reader is fixed. Not a real
+        PAN-OS key, deliberately: the check must not depend on knowing the key.
+        """
+        return {
+            "authentication-profile": {"entry": [{"@name": PROFILE}]},
+            "some-future-feature": {"login-profile": PROFILE},
+        }
+
+    @staticmethod
     def _sequence_with(member):
         """A shared authentication profile named by a shared sequence, `member` as given."""
         return {
@@ -86,36 +114,43 @@ class NameCoverageTests(TestCase):
 
     # ---------------------------------------------------------------- the acceptance test
 
-    def test_a_template_pushed_sequence_member_is_reported(self):
-        """The live defect this check was built for, end to end.
+    def test_a_template_pushed_sequence_member_is_now_fully_accounted_for(self):
+        """WHAT THIS CHECK WAS BUILT TO DETECT, AFTER THE FIX - the same payload, asserted the
+        other way round.
 
-        A member pushed from a template carries its provenance beside its text. `str()` of that
-        dict is the dict's repr, so the reference is filed under a name no object has and the
-        profile reports unused - on a profile an authentication sequence names. Both halves are
-        asserted: the under-count is unchanged, and the coverage row says where to look.
+        Until 2026-12-10 this payload under-counted: `str()` of a pushed member is the dict's
+        repr, so the reference was filed under a name no object has, the profile reported
+        `referrer_count = 0` on a profile a sequence names, and this check raised a row saying
+        where to look. P641a fixed every reader of the member shape, so now the reference
+        resolves, the profile reports its referrer, and there is NOTHING unaccounted.
+
+        Kept rather than deleted because it is the regression test for that fix at this level:
+        it fails if either reader - the referrer walk or the coverage walk - stops agreeing
+        about a pushed member. `tests.py::MemberReaderDecoratedShapeTests` covers the readers
+        one by one; this covers the two of them meeting.
         """
         self._normalize(shared=self._sequence_with({"#text": PROFILE, "@loc": "tpl-core"}))
 
         profile = AuthenticationProfile.objects.get(appliance=self.appliance, name=PROFILE)
-        self.assertEqual(profile.referrer_count, 0,
-                         "the reader defect is the thing under test and must stay in place; see "
-                         "this module's docstring if it has been fixed")
-        self.assertEqual(profile.referrer_paths, [])
-
-        issues = self._issues()
-        self.assertEqual([(i.kind, i.name) for i in issues],
-                         [("authentication profile", PROFILE)])
-        issue = issues[0]
-        self.assertEqual(issue.severity, NormalizationIssue.Severity.WARNING)
-        self.assertEqual(issue.disposition, NormalizationIssue.Disposition.KEPT,
-                         "the object normalized and exists downstream; only our accounting for "
-                         "who references it is incomplete")
+        self.assertEqual(profile.referrer_count, 1,
+                         "a pushed member must resolve to the profile's name, not to the "
+                         "repr of the dict carrying it")
         self.assertEqual(
-            issue.raw_entry["unaccounted_paths"],
+            profile.referrer_paths,
             [f"/shared/authentication-sequence/entry[{SEQUENCE}]/authentication-profiles/member"])
-        self.assertEqual(issue.raw_entry["referrer_count"], 0)
-        # The finding prose has to carry the path, because a reader cannot act on a count.
-        self.assertIn("authentication-profiles/member", issue.reason)
+        self.assertEqual(self._issues(), [],
+                         "the path is accounted for now, so there is nothing to report")
+
+    def test_the_two_walks_agree_about_a_pushed_member(self):
+        """The subtraction is set difference over strings, so the two walks have to read a
+        pushed member into the SAME name as well as the same path. Reading it two different
+        ways would make the path look unaccounted and fire on a correctly-read reference."""
+        config = {"shared": self._sequence_with({"#text": PROFILE, "@loc": "tpl-core"})}
+        referrer_paths = {where for _vsys, name, where in find_references(config)
+                          if name == PROFILE}
+        self.assertEqual(referrer_paths, {
+            f"/shared/authentication-sequence/entry[{SEQUENCE}]/authentication-profiles/member"})
+        self.assertTrue(referrer_paths <= name_paths(config, {PROFILE})[PROFILE])
 
     def test_a_locally_defined_member_is_accounted_for(self):
         """The same configuration with a plain-string member, which the reader handles.
@@ -216,13 +251,17 @@ class NameCoverageTests(TestCase):
         derivation code accordingly, removing the COV finding before the artifacts are
         finalized."* A row that survived a renormalization could not be removed by fixing
         anything."""
-        shared = self._sequence_with({"#text": PROFILE, "@loc": "tpl-core"})
+        # ON THE UNACCOUNTED-LEAF FIXTURE, not on the pushed member this used to use: that
+        # payload is accounted for since P641a, so this test would have passed with nothing
+        # to replace.
+        shared = self._unaccounted_leaf()
         self._normalize(shared=shared)
         self._normalize(shared=shared)
         self.assertEqual(len(self._issues()), 1)
 
-        # And a clean payload clears them, which is what "removing the finding" means.
-        self._normalize(shared=self._sequence_with(PROFILE))
+        # And a clean payload clears them, which is what "removing the finding" means - the
+        # same leaf, now named in the referrer set's reach, stands in for having fixed a walk.
+        self._normalize(shared={"authentication-profile": {"entry": [{"@name": PROFILE}]}})
         self.assertEqual(self._issues(), [])
 
     def test_an_appliance_with_no_snapshot_clears_its_rows_and_reports_nothing(self):
@@ -235,7 +274,8 @@ class NameCoverageTests(TestCase):
     def test_it_changes_no_column_any_control_reads(self):
         """A parallel signal, not a gate. Jason, 2026-12-09: an object with a coverage finding
         still gets its unused verdict presented."""
-        self._normalize(shared=self._sequence_with({"#text": PROFILE, "@loc": "tpl-core"}))
+        self._normalize(shared=self._unaccounted_leaf())
+        self.assertEqual(len(self._issues()), 1, "a row must exist, or this proves nothing")
         before = AuthenticationProfile.objects.get(appliance=self.appliance, name=PROFILE)
         fields = {f: getattr(before, f) for f in
                   ("referrer_count", "referrer_paths", "is_administrative")}
