@@ -102,7 +102,8 @@ from .device_identification import (
 from .wildfire_settings import WildfireSettings
 from .services_settings import LoggingSettings, UpdateServerSettings
 from .device_services import (
-    DeviceTelemetry, DnsSettings, NtpSettings, ServiceRoute, SnmpSettings, SystemIdentity)
+    DeviceTelemetry, DnsProxyObject, DnsSettings, NtpSettings, ServiceRoute, SnmpSettings,
+    SystemIdentity)
 from .password_complexity import PasswordComplexityPolicy
 from .password_profile import PasswordProfile, expiration_weakens
 from .notes import Note
@@ -273,6 +274,7 @@ __all__ = [
     "NtpSettings",
     "SnmpSettings",
     "SystemIdentity",
+    "DnsProxyObject",
     "DnsSettings",
     "DeviceTelemetry",
     "ServiceRoute",

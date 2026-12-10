@@ -18614,6 +18614,7 @@ from optivedge_integrations.integrations.models.device_services import (  # noqa
     AddressingModePosture as _SvcAddrPosture,
     DefaultCommunityExposure as _SvcCommunityExposure,
     DeviceTelemetry as _SvcTelemetry,
+    DnsProxyObject as _SvcDnsProxy,
     DnsSettings as _SvcDns,
     HostnamePosture as _SvcHostPosture,
     ManagementResolverPosture as _SvcResolverPosture,
@@ -18647,6 +18648,7 @@ from optivedge_integrations.integrations.platforms.pan_os.normalization.device_s
     _op_result as _svc_op_result,
     _originates as _svc_originates,
     chosen_paths as _svc_chosen_paths,
+    INHERITED_SERVERS_LITERAL as _SVC_INHERITED,
     dns_resolver_posture as _svc_resolver_posture,
     hostname_posture as _svc_hostname_posture,
     ntp_authentication_mechanism as _svc_auth_mechanism,
@@ -18927,6 +18929,26 @@ class DeviceServicesResolverTests(SimpleTestCase):
         self.assertEqual(
             _svc_resolver_posture(0, False, _SvcResolverMechanism.NONE, "dhcp-client"),
             _SvcResolverPosture.NONE_ON_A_LEASED_ADDRESS)
+
+    def test_a_chosen_proxy_object_with_no_readable_servers_is_not_nobody_choosing(self):
+        """P631's repair, and the member that stops it lying. A bound proxy object whose own
+        servers are inherited - or whose name resolves to no object this collection holds -
+        leaves the count at 0, and the two `no_resolver_chosen` members below would then tell a
+        client nobody chose a resolver on an appliance where somebody chose a proxy object."""
+        self.assertEqual(
+            _svc_resolver_posture(0, False, _SvcResolverMechanism.DNS_PROXY_OBJECT, "static",
+                                  proxy_servers_established=False),
+            _SvcResolverPosture.PROXY_SERVERS_NOT_ESTABLISHED)
+        # A LEASED ADDRESS DOES NOT OUTRANK IT. The mechanism was chosen either way, so the
+        # fifth member is tested before the addressing mode and not after it.
+        self.assertEqual(
+            _svc_resolver_posture(0, True, _SvcResolverMechanism.DNS_PROXY_OBJECT, "dhcp-client",
+                                  proxy_servers_established=False),
+            _SvcResolverPosture.PROXY_SERVERS_NOT_ESTABLISHED)
+        # And it does not reach an appliance that chose NOTHING, which is the common state.
+        self.assertEqual(
+            _svc_resolver_posture(0, False, _SvcResolverMechanism.NONE, "static"),
+            _SvcResolverPosture.NONE_ON_A_FIXED_ADDRESS)
 
     def test_one_resolver_and_two_are_different_ranks(self):
         """013201001085's measured state is one: a committed `servers` branch carrying `primary`
@@ -19475,6 +19497,183 @@ class DeviceServicesAbsentHostnameTests(TestCase):
         self.assertEqual(row.management_resolvers_in_force, [])
         self.assertEqual(
             row.management_resolver_posture, _SvcResolverPosture.NONE_ON_A_LEASED_ADDRESS)
+
+    #: CAPTURED VERBATIM from pan-fw-201 (691665AC334B458) on 2026-12-10, `show config merged`,
+    #: after the fixture object was written into template `ptpl_pan-fw-201` and pushed. EVERY
+    #: NODE CARRIES `@ptpl`, INCLUDING EACH `member` - which is the whole reason this payload is
+    #: pasted rather than hand-written: a reader calling `str()` on that member files the
+    #: suffix under the dict's repr, and a hand-written fixture of bare strings would pass.
+    _PAN_FW_201_DNS_PROXY = {
+        "@ptpl": "ptpl_pan-fw-201",
+        "entry": [
+            {
+                "@name": "oep-svc3-dnsproxy",
+                "@ptpl": "ptpl_pan-fw-201",
+                "default": {
+                    "@ptpl": "ptpl_pan-fw-201",
+                    "primary": {"@ptpl": "ptpl_pan-fw-201", "#text": "168.63.129.16"},
+                    "secondary": {"@ptpl": "ptpl_pan-fw-201", "#text": "1.1.1.1"},
+                },
+                "domain-servers": {
+                    "@ptpl": "ptpl_pan-fw-201",
+                    "entry": [
+                        {
+                            "@name": "oep-svc3-suffix",
+                            "@ptpl": "ptpl_pan-fw-201",
+                            "domain-name": {
+                                "@ptpl": "ptpl_pan-fw-201",
+                                "member": [
+                                    {"@ptpl": "ptpl_pan-fw-201", "#text": "oep.corp.local"},
+                                ],
+                            },
+                            "primary": {"@ptpl": "ptpl_pan-fw-201", "#text": "10.66.3.53"},
+                            "secondary": {"@ptpl": "ptpl_pan-fw-201", "#text": "10.66.3.54"},
+                        },
+                    ],
+                },
+            },
+        ],
+    }
+
+    #: The binding, from the same read. A DICT and not a string, for the same reason.
+    _PAN_FW_201_DNS_SETTING = {
+        "@ptpl": "ptpl_pan-fw-201",
+        "dns-proxy-object": {"@ptpl": "ptpl_pan-fw-201", "#text": "oep-svc3-dnsproxy"},
+    }
+
+    def _normalize_pan_fw_201_dns(self, serial, hostname, *, dns_setting=None, proxy=None):
+        station, appliance, _point = _create_panorama_enforcement_point(
+            serial_number=serial, appliance_hostname=hostname)
+        system = {"type": {"dhcp-client": {}}}
+        if dns_setting is not None:
+            system["dns-setting"] = dns_setting
+        device = {"deviceconfig": {"system": system}}
+        if proxy is not None:
+            device["network"] = {"dns-proxy": proxy}
+        Snapshot.objects.create(
+            management_station=station, appliance=appliance,
+            source_type="show_merged_config", collected_at=timezone.now(),
+            payload={"config": {"devices": {"entry": device}}})
+        from optivedge_integrations.integrations.platforms.pan_os.normalization import (
+            normalize_device_services)
+        normalize_device_services(appliance)
+        return appliance
+
+    def test_a_bound_proxy_object_contributes_its_own_two_resolvers(self):
+        """P631, END TO END, on the payload the device actually returned. Until 2026-12-10 this
+        appliance scored ONE resolver however many the object named - `1 if proxy else 0` - so
+        PAN-SVC-003 fired `one_resolver_only` at medium on the appliance with the richer DNS
+        setup. Two addresses now reach the count and nothing fires."""
+        appliance = self._normalize_pan_fw_201_dns(
+            "SERIAL-SVC-PROXY", "svc-dns-proxy",
+            dns_setting=self._PAN_FW_201_DNS_SETTING, proxy=self._PAN_FW_201_DNS_PROXY)
+        row = _SvcDns.objects.get(appliance=appliance)
+        self.assertEqual(row.resolver_mechanism, _SvcResolverMechanism.DNS_PROXY_OBJECT)
+        self.assertEqual(row.dns_proxy_object_name, "oep-svc3-dnsproxy")
+        self.assertEqual(row.chosen_resolver_count, 2)
+        self.assertEqual(row.management_resolver_posture, _SvcResolverPosture.TWO_OR_MORE)
+        # THE FK, WHICH IS WHAT MAKES THE COUNT CHECKABLE rather than asserted.
+        self.assertIsNotNone(row.dns_proxy_object)
+        self.assertEqual(row.dns_proxy_object.name, "oep-svc3-dnsproxy")
+
+    def test_the_resolvers_in_force_are_addresses_and_not_the_mechanisms_name(self):
+        """The column held the literal `dns-proxy-object:<name>`, so the one column meant to say
+        WHAT IS IN FORCE answered with the mechanism - P631. The lease address is still appended
+        because `168.63.129.16` is what this appliance's lease carries, and it is the same
+        address the object names, so it appears once."""
+        appliance = self._normalize_pan_fw_201_dns(
+            "SERIAL-SVC-FORCE", "svc-dns-force",
+            dns_setting=self._PAN_FW_201_DNS_SETTING, proxy=self._PAN_FW_201_DNS_PROXY)
+        row = _SvcDns.objects.get(appliance=appliance)
+        self.assertEqual(row.management_resolvers_in_force, ["168.63.129.16", "1.1.1.1"])
+        for entry in row.management_resolvers_in_force:
+            self.assertNotIn("dns-proxy-object:", entry)
+
+    def test_a_template_pushed_suffix_member_is_read_as_a_name_and_not_a_dict(self):
+        """THE DEFECT CLASS THIS FIXTURE EXISTS FOR. `domain-name/member` arrives as
+        `[{"@ptpl": ..., "#text": "oep.corp.local"}]`, and `str()` on that member yields the
+        dict's repr - the live bug in `authentication.py::_referenced_names` that PAN-COV-003
+        was built to catch. The suffix list is read through `iter_member_values`."""
+        appliance = self._normalize_pan_fw_201_dns(
+            "SERIAL-SVC-SFX", "svc-dns-suffix",
+            dns_setting=self._PAN_FW_201_DNS_SETTING, proxy=self._PAN_FW_201_DNS_PROXY)
+        obj = _SvcDnsProxy.objects.get(appliance=appliance, name="oep-svc3-dnsproxy")
+        self.assertEqual(obj.suffix_overrides[0]["domains"], ["oep.corp.local"])
+        self.assertEqual(obj.default_primary_address, "168.63.129.16")
+        self.assertEqual(obj.default_secondary_address, "1.1.1.1")
+
+    def test_a_per_suffix_server_is_recorded_and_never_counted(self):
+        """JASON'S RULING, 2026-12-10: the suffix overrides get their own column so an assessor
+        can see they exist WITHOUT moving the grade. PAN-SVC-003 asks how many resolvers can
+        answer an arbitrary name, and `10.66.3.53` cannot answer one outside `oep.corp.local`.
+        Ten overrides each naming one internal server would otherwise score ten."""
+        appliance = self._normalize_pan_fw_201_dns(
+            "SERIAL-SVC-RULE", "svc-dns-rule",
+            dns_setting=self._PAN_FW_201_DNS_SETTING, proxy=self._PAN_FW_201_DNS_PROXY)
+        obj = _SvcDnsProxy.objects.get(appliance=appliance, name="oep-svc3-dnsproxy")
+        self.assertEqual(obj.suffix_override_count, 1)
+        self.assertEqual(obj.default_resolver_count, 2)
+        row = _SvcDns.objects.get(appliance=appliance)
+        self.assertEqual(row.chosen_resolver_count, 2)
+        self.assertNotIn("10.66.3.53", row.management_resolvers_in_force)
+
+    def test_a_named_proxy_object_nothing_holds_does_not_read_as_nobody_choosing(self):
+        """The binding without the object - the state a collection that missed `network` would
+        leave. The name stays readable, the FK is null, and the posture says the number was not
+        established rather than claiming no resolver was chosen."""
+        appliance = self._normalize_pan_fw_201_dns(
+            "SERIAL-SVC-MISS", "svc-dns-missing",
+            dns_setting=self._PAN_FW_201_DNS_SETTING, proxy=None)
+        row = _SvcDns.objects.get(appliance=appliance)
+        self.assertEqual(row.dns_proxy_object_name, "oep-svc3-dnsproxy")
+        self.assertIsNone(row.dns_proxy_object)
+        self.assertEqual(row.chosen_resolver_count, 0)
+        self.assertEqual(row.management_resolver_posture,
+                         _SvcResolverPosture.PROXY_SERVERS_NOT_ESTABLISHED)
+        self.assertIn("dns-proxy-object:oep-svc3-dnsproxy", row.management_resolvers_in_force)
+
+    def test_an_inherited_server_is_not_read_as_an_address(self):
+        """GRAMMAR-MEASURED, NOT INSTANCE-MEASURED, and the test says so. `action=complete` on
+        pan-fw-201 offers `inherited` as a value of `default/primary` and `default/secondary`;
+        writing `inheritance/source: ethernet1/1` was REFUSED - "is not a valid reference" -
+        because no interface there is a DHCP client, so no row has ever carried this state. The
+        word must not be stored as an address, which is the conservative direction."""
+        proxy = {"entry": [{
+            "@name": "oep-svc3-inherit",
+            "default": {"primary": _SVC_INHERITED, "secondary": _SVC_INHERITED,
+                        "inheritance": {"source": "ethernet1/1"}},
+        }]}
+        appliance = self._normalize_pan_fw_201_dns(
+            "SERIAL-SVC-INH", "svc-dns-inherit",
+            dns_setting={"dns-proxy-object": "oep-svc3-inherit"}, proxy=proxy)
+        obj = _SvcDnsProxy.objects.get(appliance=appliance, name="oep-svc3-inherit")
+        self.assertTrue(obj.default_servers_are_inherited)
+        self.assertEqual(obj.default_primary_address, "")
+        self.assertEqual(obj.default_resolver_count, 0)
+        self.assertEqual(obj.default_inheritance_source, "ethernet1/1")
+        row = _SvcDns.objects.get(appliance=appliance)
+        self.assertEqual(row.chosen_resolver_count, 0)
+        self.assertEqual(row.management_resolver_posture,
+                         _SvcResolverPosture.PROXY_SERVERS_NOT_ESTABLISHED)
+
+    def test_an_object_that_left_the_configuration_leaves_the_store(self):
+        """Otherwise a deleted object keeps answering for a `dns-setting` name still pointing at
+        it, and the FK resolves to a row nothing on the appliance holds."""
+        appliance = self._normalize_pan_fw_201_dns(
+            "SERIAL-SVC-GONE", "svc-dns-gone",
+            dns_setting=self._PAN_FW_201_DNS_SETTING, proxy=self._PAN_FW_201_DNS_PROXY)
+        self.assertEqual(_SvcDnsProxy.objects.filter(appliance=appliance).count(), 1)
+        Snapshot.objects.create(
+            management_station=appliance.management_station, appliance=appliance,
+            source_type="show_merged_config", collected_at=timezone.now(),
+            payload={"config": {"devices": {"entry": {
+                "deviceconfig": {"system": {"type": {"dhcp-client": {}}}}}}}})
+        from optivedge_integrations.integrations.platforms.pan_os.normalization import (
+            normalize_device_services)
+        normalize_device_services(appliance)
+        self.assertEqual(_SvcDnsProxy.objects.filter(appliance=appliance).count(), 0)
+        row = _SvcDns.objects.get(appliance=appliance)
+        self.assertIsNone(row.dns_proxy_object)
 
     def test_an_appliance_with_no_merged_snapshot_gets_no_row_at_all(self):
         """An appliance with no row is visibly uncollected; one with a row full of defaults

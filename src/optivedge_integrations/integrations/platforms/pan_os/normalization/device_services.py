@@ -34,8 +34,8 @@ from django.contrib.contenttypes.models import ContentType
 from django.db import transaction
 
 from optivedge_integrations.integrations.models import (
-    Appliance, DeviceTelemetry, DnsSettings, FieldProvenance, ManagementInterface,
-    ManagementService, NtpSettings,
+    Appliance, DeviceTelemetry, DnsProxyObject, DnsSettings, FieldProvenance,
+    ManagementInterface, ManagementService, NtpSettings,
     ServiceRoute, SnmpSettings, Snapshot, SystemIdentity)
 from optivedge_integrations.integrations.models.device_services import (
     AddressingModePosture,
@@ -54,7 +54,7 @@ from optivedge_integrations.integrations.models.device_services import (
 )
 from optivedge_integrations.integrations.platforms.pan_os.normalization.common import (
     Implicit,
-    ABSENT, choice_child, classify_prov_type, first_text, merged_shared, provenance_raw_key, provenance_value, ensure_list, entry_provenance, parse_text_field, parse_yes_no_field, scalar_value)
+    ABSENT, choice_child, classify_prov_type, first_text, merged_shared, provenance_raw_key, provenance_value, ensure_list, entry_provenance, parse_text_field, parse_yes_no_field, scalar_value, iter_member_values)
 from optivedge_integrations.integrations.platforms.pan_os.normalization.device_configuration import (
     device_entry_from_snapshot, latest_merged_snapshot)
 
@@ -721,8 +721,9 @@ ENCRYPTED_DNS_NOT_ON_THIS_BUILD = Implicit.not_assumed(
 
 
 def dns_resolver_posture(
-    chosen_count: int, follows_lease: bool, mechanism: str, addressing_mode: str) -> str:
-    """The four-way class. PAN-SVC-003.
+    chosen_count: int, follows_lease: bool, mechanism: str, addressing_mode: str,
+    *, proxy_servers_established: bool = True) -> str:
+    """The five-way class. PAN-SVC-003.
 
     ORDERED FROM NOBODY HAVING CHOSEN THE RESOLVERS TO THE ORGANIZATION HAVING CHOSEN THEM, and
     the split between the first two members is the one that matters: an appliance with no
@@ -740,12 +741,132 @@ def dns_resolver_posture(
         return ManagementResolverPosture.TWO_OR_MORE
     if chosen_count == 1:
         return ManagementResolverPosture.ONE_RESOLVER_ONLY
+    # A CHOSEN MECHANISM WITH NO READABLE NUMBER IS NOT "NOBODY CHOSE ONE", and it has to be
+    # tested before the two members below because both of them say exactly that. A proxy object
+    # is named, so somebody chose; what is missing is its own server list - inherited from an
+    # interface lease, or belonging to an object this collection does not hold.
+    if mechanism == ResolverMechanism.DNS_PROXY_OBJECT and not proxy_servers_established:
+        return ManagementResolverPosture.PROXY_SERVERS_NOT_ESTABLISHED
     if addressing_mode == SystemIdentity.AddressingMode.DHCP_CLIENT or follows_lease:
         return ManagementResolverPosture.NONE_ON_A_LEASED_ADDRESS
     return ManagementResolverPosture.NONE_ON_A_FIXED_ADDRESS
 
 
-def _dns(appliance, snapshot, system) -> None:
+#: The literal a `default/primary` or `default/secondary` holds INSTEAD of an address when the
+#: object takes its upstream servers from an interface's DHCP lease. Offered by `action=complete`
+#: at both leaves on pan-fw-201, 2026-12-10, alongside `default/inheritance/source`.
+#:
+#: NO INSTANCE OF THIS HAS EVER BEEN READ. Writing `inheritance/source: ethernet1/1` on that
+#: appliance was REFUSED - "is not a valid reference" - because none of its interfaces is a DHCP
+#: client, so the state cannot be instantiated there without reconfiguring a data-plane
+#: interface. The branch below is therefore written against the GRAMMAR and says so: it refuses
+#: to read the word as an address, which is the conservative direction, and nothing here claims
+#: to know what else such an object carries.
+INHERITED_SERVERS_LITERAL = "inherited"
+
+
+def _dns_proxy_objects(appliance, snapshot, device_entry) -> dict[str, DnsProxyObject]:
+    """Every DNS proxy object the firewall hosts, keyed by name. `network/dns-proxy/entry`.
+
+    WHY THIS WALK EXISTS AT ALL. `_dns` counted the two `dns-setting/servers` slots and nothing
+    else, so an appliance resolving through a proxy object scored exactly ONE resolver however
+    many the object named - `chosen_count = len(configured) if configured else (1 if proxy else
+    0)` - and PAN-SVC-003 fired `one_resolver_only` at medium on the appliance with the RICHER
+    DNS setup. P631, found on a production appliance with two resolvers in the object. The
+    comment this replaces recorded why it shipped that way: the hop was one step away and
+    nothing in the lab bound a proxy object, so "a traversal written against no instance is a
+    traversal proved against its author". pan-fw-201 now binds one, built 2026-12-10.
+
+    IT NEEDED NO NEW COLLECTION. `network/dns-proxy` is inside the merged configuration this
+    domain already reads to find `dns-setting` at all.
+
+    EVERY LEAF IS READ THROUGH `scalar_value` AND EVERY LIST THROUGH `iter_member_values`,
+    because a template-pushed object arrives decorated on every node - measured verbatim on
+    pan-fw-201: `{"primary": {"@ptpl": "ptpl_pan-fw-201", "#text": "168.63.129.16"}}`, and the
+    suffix list as `{"member": [{"@ptpl": "ptpl_pan-fw-201", "#text": "oep.corp.local"}]}`. A
+    `str()` on that member yields the dict's repr, which is the live defect PAN-COV-003 was
+    built to catch in `authentication.py`.
+    """
+    network = device_entry.get("network") if isinstance(device_entry, dict) else None
+    network = network if isinstance(network, dict) else {}
+    proxy_node = network.get("dns-proxy")
+    proxy_node = proxy_node if isinstance(proxy_node, dict) else {}
+
+    rows: dict[str, DnsProxyObject] = {}
+    for entry in ensure_list(proxy_node.get("entry")):
+        if not isinstance(entry, dict):
+            continue
+        name = str(entry.get("@name") or "").strip()
+        if not name:
+            continue
+        default = entry.get("default")
+        default = default if isinstance(default, dict) else {}
+
+        primary, primary_rk, primary_rv = scalar_value(default.get("primary"))
+        secondary, secondary_rk, secondary_rv = scalar_value(default.get("secondary"))
+        inheritance = default.get("inheritance")
+        inheritance = inheritance if isinstance(inheritance, dict) else {}
+        source, source_rk, source_rv = scalar_value(inheritance.get("source"))
+
+        inherited = INHERITED_SERVERS_LITERAL in (primary.lower(), secondary.lower())
+        # THE WORD IS NOT AN ADDRESS. A leaf holding `inherited` stores nothing in the address
+        # column and contributes nothing to the count, so neither reads as a resolver anybody
+        # can name.
+        addresses = [
+            value for value in (primary, secondary)
+            if value and value.lower() != INHERITED_SERVERS_LITERAL
+        ]
+
+        overrides = []
+        suffix_node = entry.get("domain-servers")
+        suffix_node = suffix_node if isinstance(suffix_node, dict) else {}
+        for suffix in ensure_list(suffix_node.get("entry")):
+            if not isinstance(suffix, dict):
+                continue
+            domains = [value for value, _prov in iter_member_values(suffix.get("domain-name"))]
+            overrides.append({
+                "name": str(suffix.get("@name") or "").strip(),
+                "domains": domains,
+                "primary": scalar_value(suffix.get("primary"))[0],
+                "secondary": scalar_value(suffix.get("secondary"))[0],
+            })
+
+        row, _ = DnsProxyObject.objects.update_or_create(
+            appliance=appliance,
+            name=name[:64],
+            defaults={
+                "management_station": appliance.management_station,
+                "appliance_group": appliance.appliance_group,
+                "source_snapshot": snapshot,
+                "default_primary_address": (addresses[0] if len(addresses) > 0 else "")[:255],
+                "default_secondary_address": (addresses[1] if len(addresses) > 1 else "")[:255],
+                "default_servers_are_inherited": inherited,
+                "default_inheritance_source": source[:64],
+                "default_resolver_count": len(addresses),
+                # PER JASON'S RULING, 2026-12-10: the suffix overrides are recorded and are NOT
+                # added to any resolver total. PAN-SVC-003 asks how many resolvers can answer an
+                # arbitrary name, and a server scoped to `oep.corp.local` cannot answer one
+                # outside it.
+                "suffix_override_count": len(overrides),
+                "suffix_overrides": overrides,
+            },
+        )
+        _provenance(DnsProxyObject, row, [
+            ("default_primary_address", primary_rk, primary_rv),
+            ("default_secondary_address", secondary_rk, secondary_rv),
+            ("default_inheritance_source", source_rk, source_rv),
+        ])
+        rows[name] = row
+
+    # A NAME THAT LEFT THE CONFIGURATION LEAVES THE STORE. Without this an object deleted on the
+    # device keeps answering for the `dns-setting` name that still points at it, and the bound
+    # FK below would resolve to a row nothing on the appliance holds any more.
+    DnsProxyObject.objects.filter(appliance=appliance).exclude(
+        name__in=list(rows)).delete()
+    return rows
+
+
+def _dns(appliance, snapshot, system, proxy_objects=None) -> None:
     node = system.get("dns-setting")
     node = node if isinstance(node, dict) else {}
     # PRESENCE IS KEY MEMBERSHIP AND NOT TRUTHINESS, the same three states `_snmp` separates: an
@@ -789,16 +910,39 @@ def _dns(appliance, snapshot, system) -> None:
     lease_resolver = str(lease.get("dns-server") or "").strip() if lease_read else ""
     follows_lease = bool(lease_resolver) and not configured and not proxy.strip()
 
-    # THE PROXY OBJECT'S OWN RESOLVER LIST IS ONE HOP AWAY AND IS NOT FOLLOWED HERE. Nothing in
-    # this lab binds a proxy object - measured on all four appliances - so the hop has never
-    # been exercised, and a traversal written against no instance is a traversal proved against
-    # its author. The count below therefore counts a bound proxy object as ONE chosen resolver,
-    # which is the conservative direction: it cannot reach the two-or-more member on the
-    # strength of a list nobody has read.
-    chosen_count = len(configured) if configured else (1 if proxy.strip() else 0)
+    # THE PROXY OBJECT'S OWN RESOLVER LIST IS FOLLOWED NOW, which is P631's repair. Until
+    # 2026-12-10 this read `1 if proxy.strip() else 0` - a bound object counted as one resolver
+    # however many it named, so PAN-SVC-003 fired `one_resolver_only` at medium on the appliance
+    # with the RICHER DNS setup. The hop is one step inside the same merged snapshot; what was
+    # missing was an instance to prove it against, and pan-fw-201 now carries one.
+    bound_object = (proxy_objects or {}).get(proxy.strip()) if proxy.strip() else None
+    if configured:
+        chosen_count = len(configured)
+        proxy_servers_established = True
+    elif proxy.strip():
+        # `default_resolver_count` counts only `default/primary` and `default/secondary`, per
+        # the ruling. An object whose servers are inherited, or a name resolving to no object
+        # here, leaves it 0 - and that is NOT "nobody chose a resolver": see the posture's
+        # fifth member.
+        chosen_count = bound_object.default_resolver_count if bound_object else 0
+        proxy_servers_established = bool(bound_object and bound_object.default_resolver_count)
+    else:
+        chosen_count = 0
+        proxy_servers_established = True
 
+    # THE ADDRESSES, NOT THE MECHANISM'S NAME. This column held the literal
+    # `dns-proxy-object:<name>` for a proxy-resolved appliance, so the one column meant to say
+    # WHAT IS IN FORCE answered with the mechanism instead - P631. The name is still readable:
+    # `dns_proxy_object_name` holds it and the FK beside it resolves it.
     in_force = list(configured)
-    if proxy.strip():
+    if bound_object is not None:
+        in_force.extend(
+            address for address in (bound_object.default_primary_address,
+                                    bound_object.default_secondary_address)
+            if address)
+    elif proxy.strip():
+        # Named, and nothing here holds it. Naming the unresolved object beats an empty column
+        # that reads as "nothing is resolving".
         in_force.append(f"dns-proxy-object:{proxy.strip()}")
     if lease_resolver and lease_resolver not in in_force:
         in_force.append(lease_resolver)
@@ -816,13 +960,15 @@ def _dns(appliance, snapshot, system) -> None:
             "primary_resolver_address": primary[:255],
             "secondary_resolver_address": secondary[:255],
             "dns_proxy_object_name": proxy[:64],
+            "dns_proxy_object": bound_object,
             "encrypted_dns_connection_type": (encrypted or "")[:32],
             "resolver_mechanism": mechanism,
             "chosen_resolver_count": chosen_count,
             "resolution_follows_the_management_lease": follows_lease,
             "management_resolvers_in_force": in_force,
             "management_resolver_posture": dns_resolver_posture(
-                chosen_count, follows_lease, mechanism, addressing_mode),
+                chosen_count, follows_lease, mechanism, addressing_mode,
+                proxy_servers_established=proxy_servers_established),
         },
     )
     _provenance(DnsSettings, row, [
@@ -1305,7 +1451,8 @@ def normalize_device_services(appliance: Appliance) -> dict[str, int]:
     """
     snapshot = latest_merged_snapshot(appliance)
     empty = {"ntp_settings": 0, "snmp_settings": 0, "system_identities": 0,
-             "dns_settings": 0, "device_services_telemetry": 0, "service_routes": 0}
+             "dns_settings": 0, "dns_proxy_objects": 0,
+             "device_services_telemetry": 0, "service_routes": 0}
     if snapshot is None:
         return empty
     entry = device_entry_from_snapshot(snapshot)
@@ -1320,8 +1467,11 @@ def normalize_device_services(appliance: Appliance) -> dict[str, int]:
         _snmp(appliance, snapshot, system)
         # BEFORE `_dns`, which reads the row this writes. See the module docstring.
         _identity(appliance, snapshot, system)
-        _dns(appliance, snapshot, system)
+        # BEFORE `_dns`, which resolves its `dns-proxy-object` name against these rows.
+        proxy_objects = _dns_proxy_objects(appliance, snapshot, entry)
+        _dns(appliance, snapshot, system, proxy_objects)
         _telemetry(appliance, snapshot, system)
         routes = _service_routes(appliance, snapshot, entry, shared)
     return {"ntp_settings": 1, "snmp_settings": 1, "system_identities": 1,
-            "dns_settings": 1, "device_services_telemetry": 1, "service_routes": routes}
+            "dns_settings": 1, "dns_proxy_objects": len(proxy_objects),
+            "device_services_telemetry": 1, "service_routes": routes}

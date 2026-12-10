@@ -180,6 +180,25 @@ class ManagementResolverPosture(models.TextChoices):
         "No resolver chosen, on a fixed management address")
     ONE_RESOLVER_ONLY = "one_resolver_only", "One resolver only"
     TWO_OR_MORE = "two_or_more_resolvers_in_force", "Two or more resolvers in force"
+    #: A MECHANISM WAS CHOSEN AND ITS NUMBER IS NOT READABLE FROM CONFIGURATION, which the four
+    #: members above cannot say between them. Two causes, and the `dns_proxy_object` FK tells
+    #: them apart: the named object's own `default/primary` holds the literal `inherited`, so
+    #: its servers arrive with an interface's DHCP lease and are in no configuration node; or
+    #: the name resolves to no object this collection holds, which is a gap in the reading.
+    #:
+    #: IT EXISTS BECAUSE THE ALTERNATIVE LIES. Falling back to either `no_resolver_chosen`
+    #: member would tell a client nobody chose a resolver on an appliance where somebody chose
+    #: a proxy object - the same overstatement PAN-COV-001 was renamed for on 2026-12-10.
+    #:
+    #: THE INHERITED HALF IS GRAMMAR-MEASURED AND NOT INSTANCE-MEASURED. `action=complete` on
+    #: pan-fw-201 2026-12-10 offers `inherited` as a value of `default/primary` and
+    #: `default/secondary` and offers `default/inheritance/source`; an attempt to WRITE
+    #: `source: ethernet1/1` was refused - "is not a valid reference" - because no interface on
+    #: that appliance is a DHCP client, so the state could not be instantiated without
+    #: reconfiguring a data-plane interface. No row has ever carried this member.
+    PROXY_SERVERS_NOT_ESTABLISHED = (
+        "proxy_object_servers_not_established",
+        "Chosen through a proxy object whose servers are not in the configuration")
 
 
 class RecordedDecisionReconciliation(models.TextChoices):
@@ -595,6 +614,99 @@ class SystemIdentity(ProvenancedMixin, SyncTrackedModel):
         return f"{self.appliance} system identity"
 
 
+class DnsProxyObject(ProvenancedMixin, SyncTrackedModel):
+    """One DNS proxy object the firewall hosts. `network/dns-proxy/entry`.
+
+    WHY IT IS A MODEL AND NOT TWO MORE COLUMNS ON `DnsSettings`. A proxy object is a named
+    object with its own children, it exists whether or not the management plane is bound to it,
+    and more than one can exist on an appliance - pan-fw-201 holds two. A column pair on the
+    settings row could hold the bound object's addresses and nothing else: not the objects
+    nobody bound, not which of several was chosen, and not the per-suffix list the ruling below
+    says must be visible without counting.
+
+    THE NODE IS NOT WHERE P631 SAID IT WAS. Measured by `action=complete` on ptpl_pan-fw-201,
+    2026-12-10: an entry's children are `tcp-queries`, `interface`, `enabled`, `default`,
+    `static-entries`, `encrypted-dns`, `domain-servers`, `udp-queries` and `cache`. There is no
+    `server` node - asking for one answers `code=6 Invalid sequence` - and the object's own
+    upstream resolvers live at `default/primary` and `default/secondary`.
+
+    WHAT COUNTS TOWARD THE MANAGEMENT PLANE'S RESOLVER TOTAL, and what only shows. Jason's
+    ruling, 2026-12-10: *"count only server/primary|secondary toward the total, and give the
+    suffix overrides their own column so an assessor can see they exist without them moving the
+    grade."* So `default/primary` and `default/secondary` are the two that reach
+    `DnsSettings.chosen_resolver_count`, because PAN-SVC-003 asks how many resolvers can answer
+    an ARBITRARY name and a suffix-scoped server cannot answer one outside its suffix. Ten
+    `domain-servers` entries each naming one internal server would otherwise score ten with no
+    redundancy anywhere.
+
+    EVERY NODE HERE ARRIVES PROVENANCE-DECORATED WHEN THE OBJECT COMES FROM A TEMPLATE, which
+    is why this reads through `scalar_value` and `iter_member_values` and never through `str()`.
+    Captured verbatim from pan-fw-201 on 2026-12-10, every leaf and every member carrying
+    `@ptpl`: `{"primary": {"@ptpl": "ptpl_pan-fw-201", "#text": "168.63.129.16"}}` and
+    `{"member": [{"@ptpl": "ptpl_pan-fw-201", "#text": "oep.corp.local"}]}`. A reader calling
+    `str()` on that member files it under the dict's repr - the live defect in
+    `authentication.py::_referenced_names` that PAN-COV-003 was built to catch.
+    """
+
+    #: Computed here: the two counts and the inherited flag. Addresses and names are keys.
+    #: See ProvenancedMixin.DERIVED_FIELDS.
+    DERIVED_FIELDS = (
+        "default_servers_are_inherited",
+        "default_resolver_count",
+        "suffix_override_count",
+        "suffix_overrides",
+    )
+
+    management_station = models.ForeignKey(
+        "integrations.ManagementStation", on_delete=models.CASCADE,
+        related_name="dns_proxy_objects")
+    appliance = models.ForeignKey(
+        "integrations.Appliance", on_delete=models.CASCADE, related_name="dns_proxy_objects")
+    appliance_group = models.ForeignKey(
+        "integrations.ApplianceGroup", on_delete=models.CASCADE,
+        related_name="dns_proxy_objects", null=True, blank=True)
+    source_snapshot = models.ForeignKey(
+        "integrations.Snapshot", on_delete=models.CASCADE, related_name="dns_proxy_objects")
+
+    #: The entry's `@name`.
+    name = models.CharField(max_length=64)
+
+    #: `default/primary`. Empty means the object names no default resolver - which is NOT the
+    #: same as naming none at all while `domain-servers` entries exist.
+    default_primary_address = models.CharField(max_length=255, blank=True)
+    #: `default/secondary`.
+    default_secondary_address = models.CharField(max_length=255, blank=True)
+
+    #: True when `default/primary` or `default/secondary` holds the literal `inherited` rather
+    #: than an address. The addresses then arrive with an interface's DHCP lease and are in no
+    #: configuration node, so the two columns above stay empty and the count below is 0 while
+    #: the object may well be resolving. See `ManagementResolverPosture`.
+    default_servers_are_inherited = models.BooleanField(default=False)
+    #: `default/inheritance/source` - the interface whose lease supplies them.
+    default_inheritance_source = models.CharField(max_length=64, blank=True)
+
+    #: How many of `default/primary` and `default/secondary` hold an ADDRESS. 0, 1 or 2, and
+    #: `inherited` contributes nothing because it is not one.
+    default_resolver_count = models.PositiveSmallIntegerField(default=0)
+
+    #: How many `domain-servers` entries the object holds. PER THE RULING THIS NEVER REACHES A
+    #: RESOLVER TOTAL: it is here so an assessor can see the overrides exist.
+    suffix_override_count = models.PositiveSmallIntegerField(default=0)
+    #: One entry per `domain-servers/entry`: its name, the suffixes it covers and its own two
+    #: addresses. Display only - a finding must not rest on a JSON column.
+    suffix_overrides = models.JSONField(default=list, blank=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["appliance", "name"], name="unique_dns_proxy_object_per_appliance"),
+        ]
+        indexes = [models.Index(fields=["appliance"])]
+
+    def __str__(self) -> str:
+        return f"{self.appliance} dns proxy object {self.name}"
+
+
 class DnsSettings(ProvenancedMixin, SyncTrackedModel):
     """How the MANAGEMENT PLANE resolves names. PAN-SVC-003.
 
@@ -651,6 +763,15 @@ class DnsSettings(ProvenancedMixin, SyncTrackedModel):
     #: the two that hold a populated `servers` branch in the same pass, which is what makes it a
     #: reading about the branch rather than about the node.
     dns_proxy_object_name = models.CharField(max_length=64, blank=True)
+    #: The object that name resolves to, when this collection holds it. NULL AND A NON-EMPTY
+    #: NAME IS A READING, not a tidy-up: the configuration names a proxy object and nothing
+    #: here holds it, so the resolver total behind it was never established - which is what
+    #: `ManagementResolverPosture.PROXY_SERVERS_NOT_ESTABLISHED` says and what the raw name
+    #: beside it lets a reader chase. The name is kept rather than replaced by the FK for that
+    #: reason; the same shape as `IpsecPath`'s nullable ends.
+    dns_proxy_object = models.ForeignKey(
+        "integrations.DnsProxyObject", on_delete=models.SET_NULL,
+        related_name="bound_by_management_plane", null=True, blank=True)
     #: `servers/encrypted-dns`, stored for DISPLAY ONLY - no control in the catalogue asserts
     #: the transport the management plane uses to reach its resolvers.
     #:
