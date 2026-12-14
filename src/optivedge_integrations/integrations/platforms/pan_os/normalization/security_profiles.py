@@ -141,6 +141,11 @@ from optivedge_integrations.integrations.platforms.pan_os.normalization.zone_dos
     dos_profile_references,
     dos_protection_profile_values,
 )
+# THE HIP KIND'S OWN REFERRER SURFACE, imported for exactly the reason the DoS one above is: a
+# rule names a HIP profile at `source-hip`/`destination-hip` and the shipped walk reads neither.
+from optivedge_integrations.integrations.platforms.pan_os.normalization.globalprotect import (
+    hip_profile_references,
+)
 
 #: Every profile kind normalized into rows. Antivirus is here for PAN-AVW-006 and so a rule's
 #: `virus` profile resolves to an object; it writes no severity verdicts - see below.
@@ -148,7 +153,8 @@ PROFILE_KINDS = (SecurityProfile.KIND_SPYWARE, SecurityProfile.KIND_VULNERABILIT
                 SecurityProfile.KIND_VIRUS, SecurityProfile.KIND_WILDFIRE_ANALYSIS,
                 SecurityProfile.KIND_FILE_BLOCKING, SecurityProfile.KIND_DATA_FILTERING,
                 SecurityProfile.KIND_DECRYPTION, SecurityProfile.KIND_URL_FILTERING,
-                SecurityProfile.KIND_DOS_PROTECTION)
+                SecurityProfile.KIND_DOS_PROTECTION,
+                SecurityProfile.KIND_HIP_PROFILE)
 
 #: THE DOS KIND IS IN `PROFILE_KINDS` AND THAT COLLECTS ITS DEFINITIONS AND NOT ITS
 #: REFERRERS, which is worth stating because the silence would be invisible.
@@ -2418,6 +2424,19 @@ def build_normalized_security_profiles(enforcement_point: EnforcementPoint) -> S
                 kind=SecurityProfile.KIND_DOS_PROTECTION, name=dos_name,
                 referrer=f"{where}{dos_referrer}",
                 shared_scope=(dos_loc == SHARED_LOC) if pushed else shared_root,
+                via=VIA_RULE))
+        # THE SECURITY RULEBASE'S TWO HIP SLOTS, the surface the walk above cannot see either.
+        # Both slots, at the vsys-local rulebase and at both pushed ones - and the pushed ones
+        # are the point: measured 2026-12-13, a HIP profile pushed from a Panorama device group
+        # arrives in `pre-rulebase` while the firewall's own merged payload carries no
+        # `pre-rulebase` node at all, so a centrally managed estate's posture rules are not in
+        # the payload the shipped PAN-GPG-005 reader looks at. PAN-AUTH-025's remediation is a
+        # DELETION and so is this kind's, which is the worst direction to be wrong in.
+        for hip_name, hip_referrer, hip_loc in hip_profile_references(root):
+            build.references.append(ProfileReference(
+                kind=SecurityProfile.KIND_HIP_PROFILE, name=hip_name,
+                referrer=f"{where}{hip_referrer}",
+                shared_scope=(hip_loc == SHARED_LOC) if pushed else shared_root,
                 via=VIA_RULE))
         # THE RULE SURFACE for a custom URL category. The profile surfaces are read off the
         # normalized profiles below rather than walked again, because their eleven member lists

@@ -178,6 +178,27 @@ class SecurityProfile(ScopedPolicyObject):
     #: model beyond the two columns below, and the flood thresholds, the block durations and
     #: the concurrent-session ceiling are in ONE json column rather than twenty.
     KIND_DOS_PROTECTION = "dos-protection"
+    #: PAN-GPG-005's profile layer. THE NODE NAME IS THE KIND STRING, as it is for every kind
+    #: above - the collection loops build `f"profiles/{kind}"` - and `hip-profiles` is the node
+    #: on all FOUR positions it is legal at, measured 2026-12-13 on pan-fw-201 and Panorama by
+    #: `action=complete` at the entry: a firewall's vsys (`description, match`), a firewall's
+    #: own `/config/shared` (the same two), Panorama's `/config/shared` and a Panorama DEVICE
+    #: GROUP (`description, disable-override, match` on both). A made-up node under the same
+    #: parent answers code=6 `Invalid sequence`, so the reading discriminates rather than
+    #: agreeing with whatever it is asked.
+    #:
+    #: WHY A KIND AND NOT A MODEL. `ScopedPolicyObject` already owns the thing that was broken:
+    #: a vsys-scoped row hangs off the enforcement point, a shared-scoped one off the appliance
+    #: group, and `config_source` separates local from pushed. The reader PAN-GPG-005 shipped
+    #: with reads ONE of those four positions, and no model of its own would have fixed that.
+    #:
+    #: THE REFERRER WALK FOR THIS KIND IS NOT THE SHIPPED ONE - the same sentence the decryption
+    #: kind carries, for the same reason and with the same consequence. A rule names a HIP
+    #: profile at `source-hip`/`destination-hip`, never at `profile-setting`, and a profile
+    #: group cannot hold one. Left to `collect_profile_and_group_references` every HIP profile
+    #: in every estate reads `is_used` false and `referrer_count` zero, with a DELETION
+    #: remediation attached and nothing erroring. `hip_rule_references` is the second surface.
+    KIND_HIP_PROFILE = "hip-profiles"
     KIND_CHOICES = [
         (KIND_SPYWARE, "Anti-Spyware"),
         (KIND_VULNERABILITY, "Vulnerability Protection"),
@@ -188,6 +209,7 @@ class SecurityProfile(ScopedPolicyObject):
         (KIND_DECRYPTION, "Decryption"),
         (KIND_URL_FILTERING, "URL Filtering"),
         (KIND_DOS_PROTECTION, "DoS Protection"),
+        (KIND_HIP_PROFILE, "HIP Profile"),
     ]
 
     #: How far the reference walk behind `reference_reach` got. FOUR values, not a boolean,

@@ -79,6 +79,7 @@ from optivedge_integrations.integrations.platforms.pan_os.normalization import (
     normalize_enforcement_point_dynamic_address_content,
     normalize_enforcement_point_security_rules,
     normalize_appliance_group_security_profiles,
+    normalize_enforcement_point_hip_posture,
     normalize_security_profiles,
     normalize_appliance_policy_rule_settings,
     normalize_enforcement_point_security_rule_posture,
@@ -1631,6 +1632,31 @@ def renormalize_in_scope_configuration(
         else:
             policy_object_normalizations.append(PANOSPolicyObjectNormalized(
                 kind="rule profile coverage", enforcement_point=enforcement_point,
+                counts=dict(counts or {})))
+
+    # AFTER `normalize_security_profiles` ABOVE AND AFTER THE SECURITY RULES EARLIER IN THIS
+    # FUNCTION, and it has to be after BOTH: PAN-GPG-005's posture verdict is the conjunction of
+    # the HIP profiles visible to this vsys and the rules that name them, and both are stored
+    # rows a previous pass writes - so run earlier it reads the PREVIOUS run's rows, or none at
+    # all on a first collection. The verdict's three counts USED to come from one payload, the
+    # firewall's own merged config at its own vsys, and on a Panorama-managed firewall that
+    # payload holds neither half: measured 2026-12-13 on pan-fw-201, a pushed HIP profile and
+    # the pushed rule naming it appear in `show config pushed-shared-policy` while the merged
+    # read carries no `hip-profiles` and no `pre-rulebase` node at all.
+    #
+    # IT UPDATES COLUMNS ONLY. `normalize_appliance_globalprotect` in the appliance pass above
+    # still creates these rows and still owns the stale-row sweep; this corrects four of their
+    # columns and writes no row of its own.
+    for enforcement_point in enforcement_points:
+        try:
+            counts = normalize_enforcement_point_hip_posture(enforcement_point)
+        except Exception as exc:
+            policy_object_failures.append(PANOSPolicyObjectNormalizationFailure(
+                kind="globalprotect posture", enforcement_point=enforcement_point,
+                error_text=str(exc)))
+        else:
+            policy_object_normalizations.append(PANOSPolicyObjectNormalized(
+                kind="globalprotect posture", enforcement_point=enforcement_point,
                 counts=dict(counts or {})))
 
     # AFTER the profile-coverage loop above, and the two of these must stay in this order. The

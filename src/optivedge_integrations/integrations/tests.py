@@ -78,6 +78,7 @@ from optivedge_integrations.integrations.models import (
     SecurityRuleDestinationAddressRef,
     SecurityRuleSourceAddressRef,
     SecurityRuleSourceHip,
+    SecurityRuleDestinationHip,
     Snapshot,
     Zone,
     ZoneInterface,
@@ -98,9 +99,13 @@ from optivedge_integrations.integrations.platforms.pan_os.collectors.predefined 
 )
 from optivedge_integrations.integrations.platforms.pan_os.normalization.globalprotect import (
     gp_app_setting_dictionary,
+    hip_object_names,
+    hip_profile_references,
     latest_gp_app_config_dictionary_snapshot,
+    normalize_enforcement_point_hip_posture,
     normalize_globalprotect,
     normalize_globalprotect_gateways,
+    resolved_hip_posture,
 )
 from optivedge_integrations.integrations.platforms.pan_os.normalization.addresses import (
     build_normalized_addresses,
@@ -23179,3 +23184,364 @@ class MemberReaderBoundaryTests(TestCase):
         root = Path(normalization.__file__).parent
         for name in self.EXEMPT:
             self.assertTrue((root / name).exists(), name)
+
+
+class HipProfileReferenceWalkTests(SimpleTestCase):
+    """The referrer surface the shipped profile walk cannot see. PAN-GPG-005.
+
+    EVERY PAYLOAD HERE IS A WIRE SHAPE measured on pan-fw-201 and Panorama on 2026-12-13, read
+    back after a HIP object, a HIP profile and a security rule naming it were pushed from device
+    group `dg_pan-fw-201` and before they were deleted again. The fixture existed because the
+    lab holds NO HIP profile at all - `profiles/hip-profiles` answered `No such node` on all 12
+    vsys of all four appliances on 2026-10-30 - so this control's posture path had never once
+    been exercised against real content.
+    """
+
+    #: `/policy/panorama/pre-rulebase/security/rules` as the firewall served it. The member is a
+    #: DICT CARRYING ITS PROVENANCE, not a string, which is the shape that made a hand-rolled
+    #: `str(m)` read the name as a dict repr - the defect fixed across fourteen readers in
+    #: bbacf23 and the reason this walk goes through `member_names`.
+    MEASURED_PUSHED_RULE = {
+        "@name": "oep-hip7-rule-a",
+        "@loc": "dg_pan-fw-201",
+        "source-hip": {"@loc": "dg_pan-fw-201",
+                       "member": [{"@loc": "dg_pan-fw-201", "#text": "oep-hip7-prof-a"}]},
+        "destination-hip": {"@loc": "dg_pan-fw-201",
+                            "member": [{"@loc": "dg_pan-fw-201", "#text": "any"}]},
+        "action": {"@loc": "dg_pan-fw-201", "#text": "deny"},
+    }
+
+    def _root(self, node, rules):
+        return {node: {"security": {"rules": {"entry": rules}}}}
+
+    def test_a_pushed_rule_naming_a_profile_is_found_with_the_owning_rules_loc(self):
+        found = hip_profile_references(self._root("pre-rulebase", [self.MEASURED_PUSHED_RULE]))
+        self.assertEqual(found, [("oep-hip7-prof-a", "pre-rulebase/oep-hip7-rule-a",
+                                  "dg_pan-fw-201")])
+
+    def test_the_decorated_member_is_read_as_a_name_and_not_as_a_dict_repr(self):
+        """The regression bbacf23 fixed elsewhere, pinned on the shape measured HERE.
+
+        A walk using `str(member)` returns `{'@loc': ..., '#text': 'oep-hip7-prof-a'}`, which
+        matches no profile name, so the rule count reads zero and PAN-GPG-005 fires on an estate
+        that does enforce posture. The assertion is on the exact string, not on truthiness.
+        """
+        [(name, _referrer, _loc)] = hip_profile_references(
+            self._root("pre-rulebase", [self.MEASURED_PUSHED_RULE]))
+        self.assertEqual(name, "oep-hip7-prof-a")
+        self.assertNotIn("@loc", name)
+
+    def test_the_three_bare_keywords_are_not_references(self):
+        """`any`, `no-hip` and `quarantine` constrain nothing and must not count.
+
+        `any` is the commonest member in this estate - the lab's 1,122 normalized rules carry it
+        on almost every one - so a walk counting populated member lists would report the whole
+        estate as matching on posture.
+        """
+        rules = [{"@name": f"r{i}", "source-hip": {"member": [kw]},
+                  "destination-hip": {"member": [kw.upper()]}}
+                 for i, kw in enumerate(("any", "no-hip", "quarantine"))]
+        self.assertEqual(hip_profile_references(self._root("rulebase", rules)), [])
+
+    def test_both_slots_and_all_three_rulebases_are_read(self):
+        rules = [{"@name": "r1", "source-hip": {"member": ["p-src"]},
+                  "destination-hip": {"member": ["p-dst"]}}]
+        root = {}
+        for node in ("rulebase", "pre-rulebase", "post-rulebase"):
+            root.update(self._root(node, rules))
+        found = hip_profile_references(root)
+        self.assertEqual(
+            sorted(found),
+            sorted([(n, f"{node}/r1", None)
+                    for node in ("rulebase", "pre-rulebase", "post-rulebase")
+                    for n in ("p-src", "p-dst")]))
+
+    def test_a_rulebase_that_is_absent_or_holds_no_rules_yields_nothing(self):
+        for root in ({}, {"pre-rulebase": None}, {"pre-rulebase": {}},
+                     {"pre-rulebase": {"security": {"rules": None}}},
+                     self._root("pre-rulebase", [])):
+            self.assertEqual(hip_profile_references(root), [], root)
+
+    def test_a_rule_with_no_name_is_skipped_rather_than_reported_under_an_empty_referrer(self):
+        found = hip_profile_references(
+            self._root("pre-rulebase", [{"source-hip": {"member": ["p"]}}]))
+        self.assertEqual(found, [])
+
+
+class HipObjectNameReadTests(SimpleTestCase):
+    """The object half of the posture conjunction, read at every root. PAN-GPG-005."""
+
+    #: `/config/panorama/vsys/entry[@name='vsys1']/profiles` on pan-fw-201, 2026-12-13: the
+    #: pushed root is wrapped in `profiles`, the merged vsys root is not.
+    MEASURED_PUSHED_ROOT = {"profiles": {"hip-objects": {"entry": [
+        {"@name": "oep-hip7-obj-a", "@loc": "dg_pan-fw-201",
+         "host-info": {"criteria": {"client-version": {"contains": "6.2"}}}}]}}}
+
+    def test_the_pushed_root_and_the_merged_root_are_both_read(self):
+        merged = {"profiles": {"hip-objects": {"entry": [{"@name": "local-obj"}]}}}
+        self.assertEqual(hip_object_names([merged, self.MEASURED_PUSHED_ROOT]),
+                         {"local-obj", "oep-hip7-obj-a"})
+
+    def test_a_name_present_at_two_roots_is_counted_once(self):
+        self.assertEqual(
+            len(hip_object_names([self.MEASURED_PUSHED_ROOT, self.MEASURED_PUSHED_ROOT])), 1)
+
+    def test_roots_that_are_absent_empty_or_not_dicts_contribute_nothing(self):
+        self.assertEqual(hip_object_names([None, {}, [], "x", {"profiles": None},
+                                           {"profiles": {"hip-objects": None}}]), set())
+
+
+class HipPostureResolvedFromStoredRowsTests(TestCase):
+    """PAN-GPG-005's verdict over stored rows instead of one payload. The client's case.
+
+    THE DEFECT THIS PINS WAS REPORTED FROM A CLIENT ESTATE, not found here: an appliance that is
+    licensed and has rules with HIP profiles defined, reported as having no posture referenced in
+    policy. The lab could not reproduce it and still cannot without a fixture - it holds one HIP
+    object and no HIP profile - so the shapes below are the ones MEASURED on pan-fw-201 on
+    2026-12-13 while a profile and a matching pushed rule were temporarily in place.
+
+    WHAT THE OLD READER DID. It took all three counts from the firewall's merged config at its
+    own vsys. Measured that day, with the fixture pushed and committed, that payload was
+    1,260,524 bytes and contained NO `hip-profiles` node and NO `pre-rulebase` node at all - so
+    the answer was not in the payload being read, at any scope within it.
+    """
+
+    def setUp(self):
+        self.station = ManagementStation.objects.create(
+            station_type=ManagementStation.StationType.PAN_PANORAMA, hostname="pano.hip")
+        self.group = ApplianceGroup.objects.create(
+            management_station=self.station, name="dg_pan-fw-201",
+            group_type=ApplianceGroup.TYPE_STANDALONE)
+        self.appliance = Appliance.objects.create(
+            management_station=self.station, appliance_group=self.group,
+            serial_number="691665AC334B458", hostname="PA-VM", software_version="11.2.5")
+        self.group.active_appliance = self.appliance
+        self.group.save()
+        self.point = EnforcementPoint.objects.create(
+            management_station=self.station, appliance_group=self.group, vsys_name="vsys1")
+        self.snapshot = Snapshot.objects.create(
+            management_station=self.station, appliance=self.appliance,
+            source_type="show_merged_config", collected_at=timezone.now(),
+            payload={"config": {"devices": {"entry": [{
+                "@name": "localhost.localdomain",
+                "vsys": {"entry": [{"@name": "vsys1"}]}}]}}})
+        # The row as the appliance pass leaves it: every count zero, so the control fires. This
+        # is the state the client saw.
+        self.row = GlobalProtectEnforcementPoint.objects.create(
+            management_station=self.station, appliance=self.appliance,
+            source_snapshot=self.snapshot, vsys_name="vsys1",
+            scope=GlobalProtectEnforcementPoint.SCOPE_VSYS)
+
+    def _shared_profile(self, name="oep-hip7-prof-a"):
+        """A HIP profile at SHARED scope, which is where a device group's lands."""
+        return SecurityProfile.objects.create(
+            management_station=self.station, appliance_group=self.group,
+            source_snapshot=self.snapshot, kind=SecurityProfile.KIND_HIP_PROFILE, name=name,
+            namespace_type=PolicyObjectNamespace.PANORAMA_DEVICE_GROUP,
+            namespace_value="dg_pan-fw-201",
+            precedence_rank=1, config_source=SecurityRule.SOURCE_PUSHED_PRE)
+
+    def _rule_naming(self, profile_name, slot="source"):
+        rule = SecurityRule.objects.create(
+            management_station=self.station, enforcement_point=self.point,
+            source_snapshot=self.snapshot, config_source=SecurityRule.SOURCE_PUSHED_PRE,
+            effective_order=1, rule_position=1, name="oep-hip7-rule-a")
+        model = (SecurityRuleSourceHip if slot == "source" else SecurityRuleDestinationHip)
+        model.objects.create(security_rule=rule, value=profile_name, position=0)
+        return rule
+
+    def _pushed_object(self, name="oep-hip7-obj-a"):
+        return Snapshot.objects.create(
+            management_station=self.station, appliance=self.appliance,
+            enforcement_point=self.point, source_type="config_pushed_vsys_profiles",
+            collected_at=timezone.now(),
+            payload={"profiles": {"hip-objects": {"entry": [{"@name": name}]}}})
+
+    def test_a_shared_scope_profile_named_by_a_pushed_rule_resolves_the_verdict(self):
+        """The whole defect, end to end. Fails on the shipped reader at every step."""
+        self._shared_profile()
+        self._rule_naming("oep-hip7-prof-a")
+        self._pushed_object()
+        values = resolved_hip_posture(self.point)
+        self.assertEqual(values["hip_object_count"], 1)
+        self.assertEqual(values["hip_profile_count"], 1)
+        self.assertEqual(values["rules_referencing_a_hip_profile_count"], 1)
+        self.assertIs(values["posture_referenced_in_policy"], True)
+
+    def test_the_row_the_client_saw_is_corrected_in_place(self):
+        self._shared_profile()
+        self._rule_naming("oep-hip7-prof-a")
+        self._pushed_object()
+        self.assertIs(self.row.posture_referenced_in_policy, False)
+        self.assertEqual(normalize_enforcement_point_hip_posture(self.point),
+                         {"globalprotect posture rows resolved": 1})
+        self.row.refresh_from_db()
+        self.assertIs(self.row.posture_referenced_in_policy, True)
+        self.assertEqual(self.row.hip_profile_count, 1)
+
+    def test_a_vsys_scoped_profile_on_this_point_counts_too(self):
+        """The locally-defined case must keep working - this repair must not trade one for the other."""
+        SecurityProfile.objects.create(
+            management_station=self.station, enforcement_point=self.point,
+            source_snapshot=self.snapshot, kind=SecurityProfile.KIND_HIP_PROFILE,
+            name="local-prof", namespace_type=PolicyObjectNamespace.LOCAL_VSYS,
+            namespace_value="vsys1", precedence_rank=0,
+            config_source=SecurityRule.SOURCE_LOCAL)
+        self._rule_naming("local-prof")
+        self._pushed_object()
+        self.assertIs(resolved_hip_posture(self.point)["posture_referenced_in_policy"], True)
+
+    def test_a_rule_naming_the_profile_in_the_destination_slot_counts(self):
+        self._shared_profile()
+        self._rule_naming("oep-hip7-prof-a", slot="destination")
+        self._pushed_object()
+        self.assertEqual(
+            resolved_hip_posture(self.point)["rules_referencing_a_hip_profile_count"], 1)
+
+    def test_a_rule_naming_two_profiles_in_two_slots_is_counted_once(self):
+        self._shared_profile("p-a")
+        self._shared_profile("p-b")
+        rule = self._rule_naming("p-a")
+        SecurityRuleDestinationHip.objects.create(
+            security_rule=rule, value="p-b", position=0)
+        self._pushed_object()
+        values = resolved_hip_posture(self.point)
+        self.assertEqual(values["hip_profile_count"], 2)
+        self.assertEqual(values["rules_referencing_a_hip_profile_count"], 1)
+
+    def test_a_rule_naming_a_profile_that_does_not_exist_resolves_to_no_posture(self):
+        """A dangling reference is not enforcement: the profile it names matches nothing."""
+        self._rule_naming("oep-hip7-prof-a")
+        self._pushed_object()
+        values = resolved_hip_posture(self.point)
+        self.assertEqual(values["hip_profile_count"], 0)
+        self.assertEqual(values["rules_referencing_a_hip_profile_count"], 0)
+        self.assertIs(values["posture_referenced_in_policy"], False)
+
+    def test_a_profile_no_rule_names_resolves_to_no_posture(self):
+        """Posture collected and never referenced gives a non-compliant endpoint full access."""
+        self._shared_profile()
+        self._pushed_object()
+        values = resolved_hip_posture(self.point)
+        self.assertEqual(values["hip_profile_count"], 1)
+        self.assertEqual(values["rules_referencing_a_hip_profile_count"], 0)
+        self.assertIs(values["posture_referenced_in_policy"], False)
+
+    def test_a_profile_and_a_rule_with_no_object_behind_them_resolves_to_no_posture(self):
+        """A profile with no object matches nothing, so the conjunction must hold here too."""
+        self._shared_profile()
+        self._rule_naming("oep-hip7-prof-a")
+        values = resolved_hip_posture(self.point)
+        self.assertEqual(values["hip_object_count"], 0)
+        self.assertIs(values["posture_referenced_in_policy"], False)
+
+    def test_a_rule_on_another_enforcement_point_does_not_count_for_this_one(self):
+        other = EnforcementPoint.objects.create(
+            management_station=self.station, appliance_group=self.group, vsys_name="vsys2")
+        self._shared_profile()
+        self._pushed_object()
+        SecurityRuleSourceHip.objects.create(
+            security_rule=SecurityRule.objects.create(
+                management_station=self.station, enforcement_point=other,
+                source_snapshot=self.snapshot, config_source=SecurityRule.SOURCE_PUSHED_PRE,
+                effective_order=1, rule_position=1, name="r-elsewhere"),
+            value="oep-hip7-prof-a", position=0)
+        self.assertEqual(
+            resolved_hip_posture(self.point)["rules_referencing_a_hip_profile_count"], 0)
+
+    def test_an_ha_pair_sharing_one_device_group_resolves_onto_both_rows(self):
+        """One group-level cause, two rows - the model's declared convention, not a double count."""
+        peer = Appliance.objects.create(
+            management_station=self.station, appliance_group=self.group,
+            serial_number="S-PEER", hostname="PA-VM-b", software_version="11.2.5")
+        peer_row = GlobalProtectEnforcementPoint.objects.create(
+            management_station=self.station, appliance=peer, source_snapshot=self.snapshot,
+            vsys_name="vsys1", scope=GlobalProtectEnforcementPoint.SCOPE_VSYS)
+        self._shared_profile()
+        self._rule_naming("oep-hip7-prof-a")
+        self._pushed_object()
+        self.assertEqual(normalize_enforcement_point_hip_posture(self.point),
+                         {"globalprotect posture rows resolved": 2})
+        peer_row.refresh_from_db()
+        self.assertIs(peer_row.posture_referenced_in_policy, True)
+
+    def test_a_vsys_with_no_globalprotect_row_gets_none_written(self):
+        """This pass corrects columns and never creates a row: the GlobalProtect pass owns that."""
+        other = EnforcementPoint.objects.create(
+            management_station=self.station, appliance_group=self.group, vsys_name="vsys9")
+        self.assertEqual(normalize_enforcement_point_hip_posture(other),
+                         {"globalprotect posture rows resolved": 0})
+        self.assertEqual(GlobalProtectEnforcementPoint.objects.count(), 1)
+
+
+class HipPostureLocallyManagedTests(TestCase):
+    """The same verdict on a firewall with no Panorama. PAN-GPG-005.
+
+    A SEPARATE CLASS BECAUSE THE OWNER IS DIFFERENT, and the difference is the one branch the
+    device-group tests above cannot reach: `EnforcementPoint` sets `appliance` OR
+    `appliance_group`, never both, and a locally-managed point has no group to look for a
+    shared-scope profile under. That branch is an empty predicate in the profile query, and an
+    empty predicate is exactly the kind of thing that works until a Django version decides
+    otherwise - so it is exercised rather than reasoned about.
+    """
+
+    def setUp(self):
+        self.station = ManagementStation.objects.create(
+            station_type=ManagementStation.StationType.PAN_FIREWALL, hostname="fw.local")
+        self.appliance = Appliance.objects.create(
+            management_station=self.station, serial_number="S-LOCAL", hostname="fw-local",
+            software_version="11.2.5")
+        self.point = EnforcementPoint.objects.create(
+            management_station=self.station, appliance=self.appliance, vsys_name="vsys1")
+        self.snapshot = Snapshot.objects.create(
+            management_station=self.station, appliance=self.appliance,
+            source_type="show_merged_config", collected_at=timezone.now(),
+            payload={"config": {"devices": {"entry": [{
+                "@name": "localhost.localdomain",
+                "vsys": {"entry": [{
+                    "@name": "vsys1",
+                    # The object read off the MERGED vsys root, which is the only root a
+                    # firewall with no Panorama has - and the case the shipped reader got right.
+                    "profiles": {"hip-objects": {"entry": [{"@name": "local-obj"}]}}}]}}]}}})
+        self.row = GlobalProtectEnforcementPoint.objects.create(
+            management_station=self.station, appliance=self.appliance,
+            source_snapshot=self.snapshot, vsys_name="vsys1",
+            scope=GlobalProtectEnforcementPoint.SCOPE_VSYS)
+
+    def test_a_vsys_scoped_profile_and_a_local_rule_resolve_with_no_appliance_group(self):
+        SecurityProfile.objects.create(
+            management_station=self.station, enforcement_point=self.point,
+            source_snapshot=self.snapshot, kind=SecurityProfile.KIND_HIP_PROFILE,
+            name="local-prof", namespace_type=PolicyObjectNamespace.LOCAL_VSYS,
+            namespace_value="vsys1", precedence_rank=0,
+            config_source=SecurityRule.SOURCE_LOCAL)
+        rule = SecurityRule.objects.create(
+            management_station=self.station, enforcement_point=self.point,
+            source_snapshot=self.snapshot, config_source=SecurityRule.SOURCE_LOCAL,
+            effective_order=1, rule_position=1, name="r-local")
+        SecurityRuleSourceHip.objects.create(
+            security_rule=rule, value="local-prof", position=0)
+        values = resolved_hip_posture(self.point)
+        self.assertEqual(values["hip_object_count"], 1, "the merged vsys root was not read")
+        self.assertEqual(values["hip_profile_count"], 1)
+        self.assertEqual(values["rules_referencing_a_hip_profile_count"], 1)
+        self.assertIs(values["posture_referenced_in_policy"], True)
+        self.assertEqual(normalize_enforcement_point_hip_posture(self.point),
+                         {"globalprotect posture rows resolved": 1})
+        self.row.refresh_from_db()
+        self.assertIs(self.row.posture_referenced_in_policy, True)
+
+    def test_a_shared_profile_belonging_to_nobody_does_not_leak_onto_a_local_point(self):
+        """The empty predicate must be empty, not absent: a group-owned row must not match here."""
+        other_station = ManagementStation.objects.create(
+            station_type=ManagementStation.StationType.PAN_PANORAMA, hostname="pano.other")
+        other_group = ApplianceGroup.objects.create(
+            management_station=other_station, name="dg-other",
+            group_type=ApplianceGroup.TYPE_STANDALONE)
+        SecurityProfile.objects.create(
+            management_station=other_station, appliance_group=other_group,
+            source_snapshot=self.snapshot, kind=SecurityProfile.KIND_HIP_PROFILE,
+            name="elsewhere", namespace_type=PolicyObjectNamespace.PANORAMA_DEVICE_GROUP,
+            namespace_value="dg-other", precedence_rank=1,
+            config_source=SecurityRule.SOURCE_PUSHED_PRE)
+        self.assertEqual(resolved_hip_posture(self.point)["hip_profile_count"], 0)

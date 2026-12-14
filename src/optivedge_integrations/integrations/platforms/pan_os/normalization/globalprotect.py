@@ -49,19 +49,24 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from typing import Any
+from collections.abc import Iterable
 
 from django.db import transaction
+from django.db.models import Q
 
 from optivedge_integrations.integrations.models import (
     Appliance,
     AuthenticationProfile,
     CertificateProfile,
+    EnforcementPoint,
     GlobalProtectEnforcementPoint,
     GlobalProtectGateway,
     GlobalProtectGatewayAgentConfig,
     GlobalProtectGatewayClientAuth,
     GlobalProtectPortal,
     GlobalProtectPortalClientAuthRow,
+    SecurityProfile,
+    SecurityRule,
     Snapshot,
     SslTlsServiceProfile,
 )
@@ -106,6 +111,8 @@ from optivedge_integrations.integrations.platforms.pan_os.normalization.common i
     member_names,
     merged_shared,
     parse_text_field,
+    pushed_shared,
+    pushed_vsys_profiles,
     parse_yes_no_field,
     scalar_value,
     was_absent,
@@ -121,6 +128,16 @@ from optivedge_integrations.integrations.platforms.pan_os.normalization.device_i
 )
 from optivedge_integrations.integrations.platforms.pan_os.normalization.services_settings import (
     write_node_row,
+)
+# ALIASED, BECAUSE `latest_merged_snapshot` ABOVE IS A DIFFERENT FUNCTION OF THE SAME NAME:
+# `device_configuration`'s takes an APPLIANCE, which is this module's grain, and `snapshots`'
+# takes an ENFORCEMENT POINT, which is the grain `resolved_hip_posture` runs at. Importing the
+# second under its own name would silently shadow the first for every appliance-grained reader
+# in this file.
+from optivedge_integrations.integrations.platforms.pan_os.normalization.snapshots import (
+    latest_merged_snapshot as latest_point_merged_snapshot,
+    latest_pushed_shared_snapshot,
+    latest_pushed_vsys_profiles_snapshot,
 )
 
 
@@ -1109,6 +1126,54 @@ def _rules_matching_a_hip_profile(vsys: dict[str, Any], profile_names: set[str])
     return matching
 
 
+def hip_profile_references(root: Any) -> list[tuple[str, str, str | None]]:
+    """Every security rule in `root` naming a HIP profile, as (profile name, referrer, @loc).
+
+    THE SHIPPED REFERRER WALK CANNOT FIND THESE AND WOULD NOT HAVE SAID SO - the same sentence
+    `dos_profile_references` carries, reached independently and with the same consequence.
+    `collect_profile_and_group_references` matches a payload key whose NAME is the profile kind
+    carrying a member list, and a rule names a HIP profile at `source-hip`/`destination-hip`;
+    a profile GROUP cannot hold one at all, so `GROUP_MEMBER_TYPES` correctly omits it. Adding
+    `hip-profiles` to `PROFILE_KINDS` collects the DEFINITIONS and finds no referrer, so every
+    HIP profile in every estate would read `is_used` false and `referrer_count` zero with a
+    DELETION remediation attached and nothing erroring.
+
+    BOTH SLOTS AND ALL THREE RULEBASES. `source-hip` and `destination-hip` are sibling nodes
+    with no exclusivity the grammar expresses, and a HIP-matched rule pushed from Panorama
+    lands in `pre-rulebase` - MEASURED 2026-12-13 on pan-fw-201: a device-group rule naming
+    `oep-hip7-prof-a` arrived at `/policy/panorama/pre-rulebase/security/rules`, and the
+    firewall's own `show config merged` carried NO `pre-rulebase` node at all. A walk of the
+    merged vsys rulebase alone therefore cannot see a centrally managed estate's posture rules
+    - which is not "it reads the wrong scope", it is that the payload does not hold them.
+
+    THE THREE BARE KEYWORDS ARE NOT REFERENCES - `any`, `no-hip` and `quarantine`, imported
+    rather than restated - and `any` is the commonest member in this estate and constrains
+    nothing, so a count of populated member lists reports the whole lab as matching on posture.
+
+    MEMBERS ARE READ THROUGH `member_names`, never `str()`: a pushed member arrives carrying its
+    provenance beside the text - measured here as
+    `{"@loc": "dg_pan-fw-201", "#text": "oep-hip7-prof-a"}` - and the shared reader is the one
+    that survives it. The `@loc` of the owning RULE is returned rather than interpreted, so the
+    caller classifies scope from the marker exactly as it does for every other pushed referrer.
+    """
+    found: list[tuple[str, str, str | None]] = []
+    for node in ("rulebase", "pre-rulebase", "post-rulebase"):
+        container = root.get(node) if isinstance(root, dict) else None
+        if not isinstance(container, dict):
+            continue
+        _state, entries = entry_container(container, "security", "rules")
+        for entry in entries:
+            name = str(entry.get("@name") or "").strip()
+            if not name:
+                continue
+            loc = entry.get("@loc")
+            for slot in ("source-hip", "destination-hip"):
+                for member in _member_list(entry.get(slot)) or []:
+                    if member and member.lower() not in HIP_KEYWORDS:
+                        found.append((member, f"{node}/{name}", loc))
+    return found
+
+
 def normalized_posture(snapshot: Snapshot) -> list[NormalizedPosture]:
     """The host-posture verdict for every vsys of one appliance's merged payload. PAN-GPG-005.
 
@@ -1124,6 +1189,16 @@ def normalized_posture(snapshot: Snapshot) -> list[NormalizedPosture]:
     the node is `/config/shared/log-settings/hipmatch`, so one appliance-level cause reports
     nine times on a PA-5220 here. Stated rather than hidden; there is no device-local scope in
     the store to report it at instead.
+
+    THE THREE POSTURE COUNTS THIS WRITES ARE PROVISIONAL AND ARE OVERWRITTEN LATER IN THE RUN.
+    They are taken from this appliance's merged payload at its own vsys, which is where the
+    shipped reader took them and which cannot hold a Panorama-managed estate's answer - measured
+    2026-12-13, see `resolved_hip_posture`. `normalize_enforcement_point_hip_posture` runs after
+    the profile and rule passes and corrects all four columns from stored rows. They are still
+    written here rather than left null because this pass CREATES the row and `clean` asserts the
+    conjunction, so the row has to be internally consistent the moment it exists; and because a
+    locally-managed firewall's answer really is in this payload, which is the case the values
+    below are correct for.
     """
     quarantine = _hipmatch_quarantine_present(snapshot)
     out: list[NormalizedPosture] = []
@@ -1653,3 +1728,185 @@ def normalize_globalprotect_gateways(appliance: Appliance) -> dict[str, int]:
         "globalprotect_gateway_agent_configs": written_agent,
         "globalprotect_posture_points": points,
     }
+
+
+def hip_object_names(roots: Iterable[Any]) -> set[str]:
+    """Every HIP OBJECT name across the given payload roots, deduplicated.
+
+    HIP OBJECTS STAY A COUNT AND DO NOT BECOME ROWS, and the reason is measured rather than
+    assumed: nothing in the assessments app reads INSIDE one. `hip_objects_testing_client_version`
+    is a workbook column no shipped query names, and `hip_client_version_criteria` - the only
+    place an object's contents are captured at all - is read by nothing. What WAS broken is the
+    scope the count was taken at, not its shape, so this takes several roots and the caller
+    decides which: the firewall's merged vsys, its own shared position, and the two pushed reads.
+    """
+    found: set[str] = set()
+    for root in roots:
+        if not isinstance(root, dict):
+            continue
+        profiles = root.get("profiles")
+        container = profiles if isinstance(profiles, dict) else root
+        _state, entries = entry_container(container, "hip-objects")
+        for entry in entries:
+            name = str(entry.get("@name") or "").strip()
+            if name:
+                found.add(name)
+    return found
+
+
+def resolved_hip_posture(enforcement_point: EnforcementPoint) -> dict[str, Any]:
+    """PAN-GPG-005's three posture counts, taken over STORED ROWS instead of one payload.
+
+    MUST RUN AFTER `normalize_security_profiles` AND `normalize_enforcement_point_security_rules`,
+    and the dependency is on the caller's order rather than on an import - the same contract
+    `normalize_enforcement_point_rulebase_device_match` carries, for the same reason: both read
+    rows a previous pass writes, so running either early reads the PREVIOUS run's rows, or none
+    at all on a first collection.
+
+    WHY THIS EXISTS AT ALL. The shipped reader took all three counts from ONE payload - the
+    firewall's merged config, at its own vsys - and on a Panorama-managed firewall that payload
+    does not contain the answer. MEASURED 2026-12-13 on pan-fw-201, with a HIP object, a HIP
+    profile and a security rule naming it pushed from device group `dg_pan-fw-201`:
+
+        show config merged                       1,260,524 bytes, NO `hip-profiles` node and
+                                                 NO `pre-rulebase` node at all
+        show config pushed-shared-policy         carries both, at
+                                                 /policy/panorama/profiles/hip-profiles and
+                                                 /policy/panorama/pre-rulebase/security/rules
+        config get /config/panorama/vsys/
+            entry[@name='vsys1']/profiles        carries the profile, with @loc=dg_pan-fw-201
+
+    So this was never "the reader looks at the wrong scope". The payload it looks at does not
+    hold a centrally managed estate's posture configuration, and no amount of widening the walk
+    inside that payload would have found it. The profiles are now `SecurityProfile` rows of kind
+    `hip-profiles`, collected from all five roots the kind loop already walks, and the rules are
+    the `SecurityRule` rows that have carried every pushed rulebase since they were first
+    normalized - which is the thing the shipped docstring's "the pushed rulebases are not at this
+    xpath" was right about and drew the wrong conclusion from.
+
+    THE PROFILE LOOKUP SPANS TWO OWNERS, because `ScopedPolicyObject` puts a vsys-scoped row on
+    the enforcement point and a shared-scoped one on the APPLIANCE GROUP - and a shared or
+    device-group profile is the whole point of this repair, so reading only the point's own rows
+    would reproduce the defect in a new place.
+
+    A RULE IS COUNTED ONCE however many HIP profiles it names and whichever slot names them:
+    `source-hip` and `destination-hip` are sibling nodes, a rule may carry both, and the count
+    this feeds answers "do any rules act on posture", not "how many references exist".
+    """
+    profile_names = set(SecurityProfile.objects.filter(
+        kind=SecurityProfile.KIND_HIP_PROFILE,
+    ).filter(
+        Q(enforcement_point=enforcement_point)
+        | (Q(appliance_group=enforcement_point.appliance_group)
+           if enforcement_point.appliance_group_id else Q(pk__in=[])),
+    ).values_list("name", flat=True))
+
+    rule_count = 0
+    if profile_names:
+        rule_count = SecurityRule.objects.filter(
+            enforcement_point=enforcement_point,
+        ).filter(
+            Q(securityrulesourcehips__value__in=profile_names)
+            | Q(securityruledestinationhips__value__in=profile_names),
+        ).distinct().count()
+
+    # THE OBJECT COUNT, AT EVERY ROOT THE PROFILES CAME FROM. Four reads rather than one: an
+    # object pushed from a device group is no more visible in the merged payload than its
+    # profile was, and the conjunction below means a missed object silences a correctly
+    # configured estate exactly as a missed profile did.
+    roots: list[Any] = []
+    merged = latest_point_merged_snapshot(enforcement_point)
+    if merged is not None:
+        # `_vsys_entries` RAISES on a payload with no device entry, and that is caught rather
+        # than propagated so one unreadable root cannot abandon a verdict the other three can
+        # still resolve. It cannot happen on a real run: `normalize_appliance_globalprotect`
+        # reads this same snapshot through the same function to CREATE the row this pass
+        # updates, so a row existing at all means the payload parsed. Caught anyway, because the
+        # alternative is that a changed payload turns a resolvable posture verdict into a
+        # normalization failure, and the row then keeps the provisional counts - which is the
+        # defect this pass exists to correct.
+        try:
+            vsys_entries = list(_vsys_entries(merged))
+        except ValueError:
+            vsys_entries = []
+        for _name, vsys in vsys_entries:
+            if _name == enforcement_point.vsys_name:
+                roots.append(vsys)
+        shared = merged_shared(merged.payload)
+        if isinstance(shared, dict):
+            roots.append(shared)
+    pushed_profiles = latest_pushed_vsys_profiles_snapshot(enforcement_point)
+    if pushed_profiles is not None:
+        roots.append(pushed_vsys_profiles(pushed_profiles.payload))
+    pushed_shared_snapshot = latest_pushed_shared_snapshot(enforcement_point)
+    if pushed_shared_snapshot is not None:
+        roots.append(pushed_shared(pushed_shared_snapshot.payload))
+    object_names = hip_object_names(roots)
+
+    return {
+        "hip_object_count": len(object_names),
+        "hip_profile_count": len(profile_names),
+        "rules_referencing_a_hip_profile_count": rule_count,
+        # END TO END OR NOTHING, unchanged from the shipped verdict and asserted by
+        # `GlobalProtectEnforcementPoint.clean`: posture collected and never referenced gives a
+        # non-compliant endpoint exactly the access a compliant one gets, and a profile with no
+        # object behind it matches nothing.
+        "posture_referenced_in_policy": bool(
+            object_names and profile_names and rule_count > 0),
+    }
+
+
+def normalize_enforcement_point_hip_posture(enforcement_point: EnforcementPoint) -> dict:
+    """Write PAN-GPG-005's posture verdict over stored rows. MUST RUN LATE - see below.
+
+    MUST RUN AFTER `normalize_security_profiles` AND AFTER
+    `normalize_enforcement_point_security_rules`, both of which are earlier in
+    `normalize_in_scope_configuration`'s point-grained sequence. The dependency is on the
+    caller's order and not on an import, so nothing here can enforce it; a normalizer that is
+    written and never WIRED INTO THE FLOW fails silently, which has happened twice in this
+    package - the zone-protection pass produced no rows for the lab's 13 profiles until
+    2026-11-04, and five IKE/IPSec normalizers were "written and tested, were never called from
+    this flow".
+
+    IT UPDATES COLUMNS AND DOES NOT CREATE OR SWEEP ROWS. `normalize_appliance_globalprotect`
+    owns `GlobalProtectEnforcementPoint`, including the stale-row sweep, and stage 7 recorded
+    that the sweep was DELIBERATELY NOT DUPLICATED by a second writer. This pass finds the rows
+    that already exist for this vsys and corrects four of their columns; a vsys with no row gets
+    none from here, which is the correct outcome for an appliance the GlobalProtect pass did not
+    reach.
+
+    AND THE REVERSE IS STATED BECAUSE IT IS NOT SYMMETRIC: a GP row whose vsys has NO enforcement
+    point is never visited by this pass and keeps the provisional counts `normalized_posture`
+    wrote from the merged payload. That is the right outcome for a vsys outside the engagement -
+    nothing resolves rows nobody assessed - but it means the two writers can disagree about one
+    appliance, and the GP row carries no marker saying which of them last touched it.
+
+    ONE ENFORCEMENT POINT CAN OWN SEVERAL GP ROWS. The point belongs to an appliance OR to an
+    appliance group, and a group holds both members of an HA pair - while a GP row is keyed
+    (appliance, scope, vsys_name). So a Panorama-managed pair's one set of pushed profiles
+    resolves onto two rows, which is this model's declared convention for a group-level cause
+    and not a double count.
+    """
+    values = resolved_hip_posture(enforcement_point)
+    if enforcement_point.appliance_id:
+        appliances = [enforcement_point.appliance]
+    elif enforcement_point.appliance_group_id:
+        appliances = list(enforcement_point.appliance_group.appliances.all())
+    else:
+        appliances = []
+    rows = GlobalProtectEnforcementPoint.objects.filter(
+        appliance__in=appliances,
+        scope=ApplianceScopedObject.SCOPE_VSYS,
+        vsys_name=enforcement_point.vsys_name,
+    )
+    written = 0
+    for row in rows:
+        for field, value in values.items():
+            setattr(row, field, value)
+        # `full_clean` RATHER THAN A BARE SAVE, because `clean` asserts the conjunction between
+        # the three counts and the boolean - the one invariant this pass could break by writing
+        # them inconsistently, and the reason all four are set from one dict above.
+        row.full_clean()
+        row.save(update_fields=[*values.keys(), "updated_at"])
+        written += 1
+    return {"globalprotect posture rows resolved": written}

@@ -45,6 +45,7 @@ from optivedge_integrations.integrations.platforms.pan_os.normalization.login_ba
     normalize_login_banner,
 )
 from optivedge_integrations.integrations.platforms.pan_os.normalization.globalprotect import (
+    normalize_enforcement_point_hip_posture,
     normalize_globalprotect,
     normalize_globalprotect_gateways,
 )
@@ -929,6 +930,7 @@ __all__ = [
     "normalize_enforcement_point_zones",
     "normalize_rulebase_device_match",
     "normalize_collected_response",
+    "normalize_enforcement_point_hip_posture",
     "normalize_security_profiles",
     "normalize_security_rule_profile_coverage",
     "normalize_appliance_cloud_app_engine",
