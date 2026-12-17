@@ -100,14 +100,45 @@ Three things it has to get right, each with a test:
 * **CRLF survives.** Files are read and written as bytes; text mode would rewrite the line
   endings, and a `.cmd` with bare LF misbehaves under cmd.exe.
 
+## Ingest
+
+`ingest.py` reads a bundle; `flows.ingest_collection_bundle` replays it. The page is the same
+Collection Script page that generates the script: choose the archive, read the manifest, then
+ingest.
+
+* **The manifest is the contract.** Only items whose status is `ok` are read - a `failed` item's
+  file is deleted by the script, and an `error` item's file is a PAN-OS error envelope, which is
+  not configuration. Manifest paths are Windows-separated and zip entries are not, so every path
+  is normalized before it is looked up. A file in a folder the manifest does not name as a
+  station is reported, not silently dropped.
+* **Snapshots are dated when the DEVICE answered**, from the manifest, never from the clock at
+  ingest time. Every reader in this package orders on `-collected_at`, so defaulting to now would
+  make an old bundle outrank a recent live collection across the whole estate.
+* **Order is the design.** The station's two files first, persisted *and* normalized, because
+  `persist_show_managed_devices` writes one snapshot and creates no topology at all - every
+  Appliance, ApplianceGroup and EnforcementPoint row comes from `normalize_show_managed_devices`.
+  Then the per-appliance files, then one pushed-policy copy per owner, then the same tail the live
+  collection has: renormalize, rebuild the device-group bindings, rebuild the security-rule search
+  vocabulary.
+* **One pushed-policy copy per owner.** The script has no concept of an appliance group, so on an
+  HA pair it asks both members and the bundle holds two files competing for one row. The active
+  member's copy wins, with the peer's as a fallback for the case the script skipped the active
+  member as not connected.
+* **Scope is not set by an ingest.** The estate is discovered; which enforcement points are in
+  scope stays an engagement decision with its own control.
+* **The station is created when absent,** from the manifest hostname - never from the folder name,
+  which `Get-StationFolderName` has sanitized. A bundle whose serials already belong to a station
+  under a different name is refused rather than minting a second copy of one estate.
+* **Eighteen source types a bundle cannot carry** are listed in `SOURCE_TYPES_A_BUNDLE_CANNOT_CARRY`
+  and shown on the preview, because an assessor needs to know which questions were never put to
+  the device at all.
+
 ## Not built yet
 
 * **Encryption.** The archive is plaintext. The plan: a per-environment RSA keypair generated in
   the app, the public key baked into the generated script, AES-256-CBC with encrypt-then-HMAC
   for the archive and RSA-OAEP-SHA256 for the AES key. `AesGcm` and PEM import are both absent
   from .NET Framework, which is what picks those primitives.
-* **Ingest.** Replaying a bundle through the same persistence and normalization the live flow
-  uses. The manifest is the contract; read only items whose status is `ok`.
 * **Generation.** The script is static here. It becomes a template with the public key and the
   client's name substituted in.
 * **Signing.** Unsigned, so the `.cmd` launcher is what makes it start. Group Policy can set the

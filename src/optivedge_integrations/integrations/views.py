@@ -6,7 +6,11 @@ workflow. Keep vendor session, collection, and persistence logic out of this lay
 
 import json
 import logging
+import os
+import shutil
+import tempfile
 import threading
+import time
 from dataclasses import dataclass
 
 from django.contrib import messages
@@ -1035,11 +1039,20 @@ def station_work_in_progress(management_station: ManagementStation) -> bool:
 
 def collection_in_progress(management_station: ManagementStation) -> bool:
     """Whether step 3 is running for this station: either half of it, configuration or
-    EDL/FQDN, holds a RUNNING run."""
+    EDL/FQDN, holds a RUNNING run - or a bundle ingest does."""
+    from optivedge_integrations.integrations.platforms.pan_os.flows import (
+        BUNDLE_INGEST_RUN_REASON)
+
     return IntegrationRun.objects.filter(
         management_station=management_station,
         status=IntegrationRun.STATUS_RUNNING,
-        events__reason__in=(_COLLECTION_RUN_REASON, _DYNAMIC_CONTENT_RUN_REASON),
+        # THE INGEST IS IN THIS LIST because it rewrites the same rows a collection does. Leave it
+        # out and a live collection can be started on top of a running ingest, which is the
+        # interleaved delete-and-recreate `station_work_in_progress` exists to prevent. The other
+        # site that filters on these two reasons - the background collection's own cleanup - must
+        # NOT include it: that one closes only the runs its own thread opened.
+        events__reason__in=(_COLLECTION_RUN_REASON, _DYNAMIC_CONTENT_RUN_REASON,
+                            BUNDLE_INGEST_RUN_REASON),
     ).exists()
 
 
@@ -1640,7 +1653,23 @@ class CollectionScriptView(TemplateView):
         context["has_environment"] = environment is not None
         return context
 
+    #: Where a previewed bundle waits between the two posts. Held in the SESSION rather than
+    #: taken from the form, so no request ever names a path on this machine: the preview puts a
+    #: directory it made there and the ingest reads it back.
+    BUNDLE_SESSION_KEY = "collection_bundle"
+
     def post(self, request, *args, **kwargs):
+        """Three posts on one page: download the script, preview a bundle, ingest it.
+
+        Dispatched on an explicit `action`, with the DOWNLOAD as the default so the form that
+        shipped before ingest existed - a bare `client_name` - keeps working.
+        """
+        action = (request.POST.get("action") or "").strip()
+        if action == "preview":
+            return self.preview_bundle(request)
+        if action == "ingest":
+            return self.ingest_bundle(request)
+
         client_name = (request.POST.get("client_name") or "").strip()
         if not client_name:
             messages.error(request, "Enter the client name to put on the script.")
@@ -1650,6 +1679,221 @@ class CollectionScriptView(TemplateView):
         response = HttpResponse(package.content, content_type="application/zip")
         response["Content-Disposition"] = f'attachment; filename="{package.file_name}"'
         return response
+
+    # --- ingest ---------------------------------------------------------------------------
+
+    #: An upload bigger than this is refused BEFORE a byte is written. `open_bundle`'s ceiling is
+    #: on the EXPANDED archive and cannot run until the file is on disk, by which point a customer
+    #: bundle is already there twice - once in Django's own upload temp file and once in ours.
+    MAX_UPLOAD_BYTES = 4 * 1024 * 1024 * 1024
+
+    #: How long an abandoned preview's directory is left before the next preview sweeps it.
+    HELD_BUNDLE_MAX_AGE_SECONDS = 24 * 60 * 60
+
+    def _discard_held_bundle(self, request) -> None:
+        held = request.session.pop(self.BUNDLE_SESSION_KEY, None)
+        if isinstance(held, dict) and held.get("directory"):
+            shutil.rmtree(held["directory"], ignore_errors=True)
+
+    def _sweep_abandoned_bundles(self, keep: str = "") -> None:
+        """Delete previewed bundles nobody ingested.
+
+        A PREVIEW THAT IS NEVER INGESTED LEAVES THE WHOLE ARCHIVE ON DISK. Closing the tab,
+        pressing the wrong button or letting the session expire all do it, and what is left behind
+        is a customer's entire raw configuration, for as long as the machine lives. The session
+        that made it can no longer reach it, so the next preview sweeps what is older than a day.
+        """
+        root = tempfile.gettempdir()
+        cutoff = time.time() - self.HELD_BUNDLE_MAX_AGE_SECONDS
+        try:
+            names = os.listdir(root)
+        except OSError:  # pragma: no cover - an unreadable temp dir is not this view's problem
+            return
+        for name in names:
+            if not name.startswith("optivedge-bundle-"):
+                continue
+            path = os.path.join(root, name)
+            if path == keep:
+                continue
+            try:
+                if os.path.getmtime(path) < cutoff:
+                    shutil.rmtree(path, ignore_errors=True)
+            except OSError:  # pragma: no cover - it went away under us, which is the goal
+                continue
+
+    def preview_bundle(self, request):
+        """Read the manifest and show what the bundle holds, WITHOUT writing anything.
+
+        Manifest only - no XML is parsed here. The preview exists for the two things an operator
+        cannot otherwise discover: that the snapshots will be dated when the device answered
+        rather than today, and which eighteen source types a bundle cannot carry at all. Leaving
+        either to be found in a finding is the failure this page is meant to prevent.
+        """
+        from optivedge_integrations.integrations.scripted_collection.ingest import (
+            BundleError,
+            SOURCE_TYPES_A_BUNDLE_CANNOT_CARRY,
+            open_bundle,
+        )
+
+        upload = request.FILES.get("bundle")
+        if upload is None:
+            messages.error(request, "Choose the .zip the collection script produced.")
+            return HttpResponseRedirect(reverse("collection_script"))
+        if upload.size and upload.size > self.MAX_UPLOAD_BYTES:
+            messages.error(
+                request,
+                f"That archive is {upload.size} bytes, over this reader's "
+                f"{self.MAX_UPLOAD_BYTES}-byte ceiling.")
+            return HttpResponseRedirect(reverse("collection_script"))
+
+        self._discard_held_bundle(request)
+        self._sweep_abandoned_bundles()
+        directory = tempfile.mkdtemp(prefix="optivedge-bundle-")
+        held_path = os.path.join(directory, "bundle.zip")
+        try:
+            with open(held_path, "wb") as handle:
+                for chunk in upload.chunks():
+                    handle.write(chunk)
+            with open_bundle(held_path) as bundle:
+                stamps = sorted(item.collected_at for item in bundle.items)
+                preview = {
+                    "file_name": upload.name,
+                    "script_version": bundle.script_version,
+                    "collected_on": bundle.collected_on,
+                    "stations": [
+                        {"hostname": s.hostname, "serials": len(s.serials)}
+                        for s in bundle.stations
+                    ],
+                    "ok_count": len(bundle.items),
+                    "skipped": [
+                        {"path": i.path, "status": i.status, "message": i.message}
+                        for i in bundle.skipped
+                    ],
+                    "unrecognized": [i.file_name for i in bundle.unrecognized],
+                    "oldest": stamps[0] if stamps else None,
+                    "newest": stamps[-1] if stamps else None,
+                    "cannot_carry": list(SOURCE_TYPES_A_BUNDLE_CANNOT_CARRY),
+                }
+        except BundleError as exc:
+            shutil.rmtree(directory, ignore_errors=True)
+            messages.error(request, str(exc))
+            return HttpResponseRedirect(reverse("collection_script"))
+        except Exception as exc:  # pragma: no cover - defensive
+            shutil.rmtree(directory, ignore_errors=True)
+            messages.error(request, f"The archive could not be read: {exc}")
+            return HttpResponseRedirect(reverse("collection_script"))
+
+        request.session[self.BUNDLE_SESSION_KEY] = {
+            "directory": directory, "name": upload.name}
+        context = self.get_context_data()
+        context["bundle_preview"] = preview
+        return self.render_to_response(context)
+
+    def ingest_bundle(self, request):
+        """Replay the previewed bundle. Synchronous and atomic, deliberately.
+
+        The other long-running buttons run on a daemon thread because they wait on a network. An
+        ingest waits on nothing: it reads local files, and `ingest_collection_bundle` wraps each
+        station in `transaction.atomic()`, so a request that dies mid-way leaves no half-ingested
+        estate. Running it in the request is what makes that guarantee hold, and it is why the
+        summary can be shown rather than inferred from an events tab.
+        """
+        from optivedge_integrations.integrations.platforms.pan_os.flows import (
+            ingest_collection_bundle)
+        from optivedge_integrations.integrations.scripted_collection.ingest import (
+            BundleError, open_bundle)
+
+        held = request.session.get(self.BUNDLE_SESSION_KEY)
+        if not isinstance(held, dict) or not held.get("directory"):
+            messages.error(
+                request, "The uploaded bundle is no longer held. Choose the file again.")
+            return HttpResponseRedirect(reverse("collection_script"))
+        held_path = os.path.join(held["directory"], "bundle.zip")
+        if not os.path.exists(held_path):
+            self._discard_held_bundle(request)
+            messages.error(
+                request, "The uploaded bundle is no longer held. Choose the file again.")
+            return HttpResponseRedirect(reverse("collection_script"))
+
+        try:
+            with open_bundle(held_path) as bundle:
+                # NOT ON TOP OF WORK ALREADY RUNNING. Every other row-rewriting action checks
+                # this; an ingest beside a background collection or renormalize would interleave
+                # delete-and-recreate on the same enforcement points. Checked for a station that
+                # already exists - one this bundle will create cannot have work running on it.
+                busy = [
+                    s.hostname for s in bundle.stations
+                    if (existing := ManagementStation.objects.filter(
+                        hostname=s.hostname).first()) is not None
+                    and station_work_in_progress(existing)
+                ]
+                if busy:
+                    messages.error(
+                        request,
+                        f"A collection or renormalize is already running for "
+                        f"{', '.join(busy)}. Ingest once it finishes - the two write the same "
+                        f"rows. The uploaded file is still held.")
+                    return HttpResponseRedirect(reverse("collection_script"))
+                results = ingest_collection_bundle(bundle)
+        except NormalizationRefused as exc:
+            messages.error(request, str(exc))
+            self._discard_held_bundle(request)
+            return HttpResponseRedirect(reverse("collection_script"))
+        except BundleError as exc:
+            messages.error(request, str(exc))
+            self._discard_held_bundle(request)
+            return HttpResponseRedirect(reverse("collection_script"))
+
+        self._discard_held_bundle(request)
+        landed = [r for r in results if r.management_station is not None]
+        for result in results:
+            # A STATION THAT COULD NOT BE INGESTED AT ALL still gets its own line, because the
+            # others may have landed: the stations commit separately, so "one failed" and "none
+            # landed" are different outcomes and the operator must be able to tell them apart.
+            if result.management_station is None:
+                messages.error(request, result.error)
+                continue
+            station = result.management_station
+            messages.success(
+                request,
+                f"{station.hostname}: {result.appliances_discovered} appliance(s), "
+                f"{result.appliance_groups_discovered} group(s) and "
+                f"{result.enforcement_points_discovered} enforcement point(s), from "
+                f"{len(result.appliance_snapshots) + len(result.group_snapshots) + len(result.vsys_snapshots) + len(result.station_snapshots)} "
+                f"collected file(s).")
+            if not result.enforcement_points_in_scope:
+                # THE STEP THAT IS EASY TO MISS. Nothing is normalized until scope is chosen, and
+                # an ingest that said only "succeeded" would read as a finished job.
+                messages.warning(
+                    request,
+                    f"Nothing on {station.hostname} is in scope yet, so no configuration has "
+                    f"been normalized. Choose the enforcement points in scope on the station, "
+                    f"then renormalize.")
+            for serial in result.serials_without_a_merged_config:
+                messages.warning(
+                    request,
+                    f"{serial} is in {station.hostname}'s inventory but the bundle holds no "
+                    f"configuration for it, so nothing about how it is configured has been "
+                    f"assessed.")
+            for name in result.groups_without_a_pushed_copy:
+                messages.warning(
+                    request,
+                    f"{name} has no pushed-policy file in the bundle, from any member.")
+            for path, error in result.item_failures:
+                messages.warning(request, f"{path}: {error}")
+            if result.normalization_failures:
+                # WITHOUT THIS, every security rule, address and zone on the station could fail
+                # to normalize and the page would still say the ingest succeeded.
+                messages.warning(
+                    request,
+                    f"{len(result.normalization_failures)} normalization failure(s) on "
+                    f"{station.hostname}. The Events tab on the station has each one.")
+
+        if len(landed) == 1:
+            return HttpResponseRedirect(
+                reverse("management_station_detail",
+                        kwargs={"pk": landed[0].management_station.pk}))
+        return HttpResponseRedirect(reverse("management_station_list"))
 
 
 class NoteListView(TemplateView):

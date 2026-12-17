@@ -6,11 +6,14 @@ session behavior or direct data-shaping rules.
 
 from __future__ import annotations
 
+import dataclasses
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from typing import Any
 
 from django.db import transaction
 from django.db.models import Q
+from django.utils import timezone
 
 from optivedge_integrations.integrations.models import (
     AddressGroup,
@@ -18,6 +21,8 @@ from optivedge_integrations.integrations.models import (
     Appliance,
     ApplianceGroup,
     EnforcementPoint,
+    IntegrationEvent,
+    IntegrationRun,
     ManagementStation,
     PolicyObjectNamespace,
     SecurityRule,
@@ -63,6 +68,7 @@ from optivedge_integrations.integrations.platforms.pan_os.collectors import (
     set_target_vsys,
 )
 from optivedge_integrations.integrations.platforms.pan_os.collectors.device_groups import (
+    DG_HIERARCHY_SOURCE_TYPE,
     collect_show_dg_hierarchy,
 )
 from optivedge_integrations.integrations.platforms.pan_os.collectors.types import PANOSCollectedResponse
@@ -2347,3 +2353,458 @@ def refresh_in_scope_dynamic_content(
         dynamic_content_normalizations=dynamic_content_normalizations,
         dynamic_content_failures=dynamic_content_failures,
     )
+
+
+# ---------------------------------------------------------------------------
+# Scripted-collection ingest
+# ---------------------------------------------------------------------------
+#
+# THE BUNDLE IS A SECOND SOURCE FOR THIS PIPELINE, NOT A SECOND PIPELINE. Everything below
+# replays files through the same `persist_*` and `normalize_*` functions a live collection uses;
+# the only thing it adds is deciding which row owns each file and what hour it was collected.
+# `scripted_collection.ingest` reads the archive and builds the `PANOSCollectedResponse` objects.
+
+
+#: The three reasons a bundle ingest records. Named here so the station's events tab and the
+#: tests agree about them, the way `_RENORMALIZE_RUN_REASON` does for the renormalize.
+BUNDLE_INGEST_RUN_REASON = "BundleIngestStarted"
+BUNDLE_INGEST_GAP_REASON = "BundleIngestGap"
+BUNDLE_INGEST_DONE_REASON = "BundleIngestCompleted"
+
+
+@dataclass(slots=True)
+class PANOSBundleStationIngest:
+    """What one station's replay did, in enough detail for a page to answer "and what did not"."""
+
+    #: None only when the station could not be resolved at all - a firewall station, or a
+    #: duplicate estate. `error` then carries the sentence the operator is shown.
+    management_station: ManagementStation | None
+    station_created: bool
+    error: str = ""
+    station_snapshots: list[str] = field(default_factory=list)
+    appliance_snapshots: list[tuple[str, str]] = field(default_factory=list)
+    group_snapshots: list[tuple[str, str]] = field(default_factory=list)
+    vsys_snapshots: list[tuple[str, str, str]] = field(default_factory=list)
+    #: Serials the bundle collected that the station's own inventory does not place. The script
+    #: collects what the scope file names even when `show devices all` never listed it.
+    serials_without_an_appliance: list[str] = field(default_factory=list)
+    #: THE INVERSE, AND THE MORE DANGEROUS ONE: a device the inventory lists that the bundle holds
+    #: no merged config for, because the script skipped it as not connected. Without naming it the
+    #: estate looks complete - `normalize_show_managed_devices` creates the Appliance row and
+    #: stamps `last_synced_at` from the inventory, so an appliance with no configuration at all
+    #: reads as synced, and almost every control rests on that merged config.
+    serials_without_a_merged_config: list[str] = field(default_factory=list)
+    #: An owner whose pushed policy is in no member's folder - every candidate serial was skipped
+    #: as not connected, or the collection stopped before reaching them.
+    groups_without_a_pushed_copy: list[str] = field(default_factory=list)
+    points_without_a_pushed_copy: list[str] = field(default_factory=list)
+    #: One per file that could not be read or persisted. The rest of the bundle still lands.
+    item_failures: list[tuple[str, str]] = field(default_factory=list)
+    appliances_discovered: int = 0
+    appliance_groups_discovered: int = 0
+    enforcement_points_discovered: int = 0
+    enforcement_points_in_scope: int = 0
+    renormalization: PANOSInScopeRenormalizationResult | None = None
+    device_group_bindings: int | None = None
+    search_vocabulary_entries: int | None = None
+    #: Every `*_failures` entry the renormalize reported, as (reason, text). Read generically from
+    #: the result's fields rather than from a hand-written list of the dozen-odd failure kinds,
+    #: so a new normalizer's failures are reported the day it is added and not the day somebody
+    #: notices they are missing.
+    normalization_failures: list[tuple[str, str]] = field(default_factory=list)
+    #: The run this ingest opened. Opened BEFORE anything is written and closed after, because
+    #: `integration_work_in_progress()` keys on a RUNNING run: without one, an assessment findings
+    #: run could read normalized rows while this rewrites them. Also the station page's only
+    #: record that an ingest happened at all.
+    run: Any = None
+
+
+def _bundle_station(bundle, station) -> ManagementStation:
+    """The `ManagementStation` this bundle's station is, creating it when absent.
+
+    CREATED RATHER THAN REQUIRED, because the premise of scripted collection is an estate this
+    deployment cannot reach - demanding a station row first means demanding credentials for a
+    device nobody here can log in to. The hostname comes from the MANIFEST, never from the folder
+    name: `Get-StationFolderName` replaces everything outside `[A-Za-z0-9.\\-_]` with `_`, so an
+    IPv6-addressed Panorama would be minted as `2001_db8__1` and a later live sync would create a
+    second station holding the same estate.
+
+    A `PAN_FIREWALL` station is REFUSED. `is_panorama_managed` reads `station_type`, and nine
+    normalizers gate on it - landing a Panorama bundle on a firewall station would silently flip
+    all nine. The bundle can only have come from a Panorama: both of its station-level commands
+    exist nowhere else.
+    """
+    from optivedge_integrations.integrations.scripted_collection.ingest import BundleError
+
+    existing = ManagementStation.objects.filter(hostname=station.hostname).first()
+    if existing is None:
+        # THE SAME ESTATE UNDER A SECOND NAME IS THE WORST OUTCOME THIS CAN HAVE, and it is not
+        # exotic: `show devices all` carries nothing that names the Panorama itself, so the
+        # hostname is whatever the customer typed into the scope file's `[section]` header - the
+        # management IP where we hold the DNS name, or the short name where we hold the FQDN.
+        # Appliance is unique on (station, serial), so a second station mints a SECOND COPY of
+        # every appliance, group and enforcement point, and one estate silently becomes two. The
+        # serials are the one durable identifier a bundle carries, so they are what catches it.
+        owners = (
+            Appliance.objects.filter(serial_number__in=station.serials)
+            .exclude(management_station__hostname=station.hostname)
+            .values_list("management_station__hostname", flat=True)
+            .distinct()
+        )
+        owners = sorted(set(owners))
+        if owners:
+            raise BundleError(
+                f"The serials in this bundle already belong to "
+                f"{', '.join(owners)}, so ingesting it as {station.hostname} would create a "
+                f"second copy of the same estate. Either collect it again with the scope file's "
+                f"section header set to {owners[0]}, or rename the station first.")
+    if existing is not None:
+        if existing.station_type != ManagementStation.StationType.PAN_PANORAMA:
+            raise BundleError(
+                f"{station.hostname} is recorded as a {existing.get_station_type_display()} "
+                f"station, and a collection bundle can only come from Panorama. Ingesting it "
+                f"here would change how every pushed-policy normalizer reads this estate.")
+        return existing
+    return ManagementStation.objects.create(
+        hostname=station.hostname,
+        station_type=ManagementStation.StationType.PAN_PANORAMA,
+    )
+
+
+def _pushed_copy(index, folder, candidates, file_name, vsys_name=""):
+    """The one pushed-policy file to use for an owner, and the serial it came from.
+
+    THE BUNDLE HOLDS ONE COPY PER SERIAL AND PERSISTENCE TAKES ONE OWNER. The script has no
+    concept of an appliance group, so it asks every device; on an HA pair that is two files
+    competing for one row. Writing both would make the winner whichever serial the script reached
+    last - that is, the order the customer typed serials into the scope file - and the two are not
+    guaranteed identical, since `shared-policy-md5sum` is the only signal that a member's pushed
+    policy is current and pair members can disagree.
+
+    `candidates` is the preferred appliance first, then the owner's other members. The fallback is
+    not theoretical: the script SKIPS a device the station reports as not connected, while
+    `show devices all` still lists it, so the preferred member can be exactly the one with no
+    folder in the bundle while its peer's copy sits there.
+    """
+    for appliance in candidates:
+        key = ((folder, appliance.serial_number, vsys_name, file_name) if vsys_name
+               else (folder, appliance.serial_number, file_name))
+        item = index.get(key)
+        if item is not None:
+            return item, appliance.serial_number
+    return None, ""
+
+
+def ingest_collection_bundle(
+    bundle,
+    *,
+    normalize: bool = True,
+) -> list[PANOSBundleStationIngest]:
+    """Replay a scripted-collection bundle into snapshots, topology and normalized rows.
+
+    ORDER IS THE WHOLE DESIGN, and each step depends on the one above it:
+
+        station files   ->  `normalize_show_managed_devices` creates every Appliance,
+                            ApplianceGroup, EnforcementPoint and EnforcementNode row. Persistence
+                            alone creates NONE of them - `persist_show_managed_devices` is a
+                            one-line delegate that writes a single snapshot - so this step is
+                            persist AND normalize, and nothing below it has a row to hang off
+                            until it has run.
+        appliance files ->  one snapshot per appliance per command.
+        pushed policy   ->  group- and vsys-scoped, one copy per owner (see `_pushed_copy`).
+        renormalize     ->  the same function the live flow ends with. `choose_local_appliance`
+                            resolves a group member by asking which one already HAS a merged
+                            config, so the appliance pass must be complete before this.
+        bindings        ->  `rebuild_device_group_bindings` reads the provenance rows the
+                            renormalize just wrote. The Renormalize button does NOT rebuild them,
+                            so ingest cannot leave this to an operator pressing it afterwards.
+
+    SCOPE IS NOT SET HERE. `EnforcementPoint.in_scope` defaults false and the renormalize filters
+    on it, so a fresh station normalizes nothing and the result says so - `enforcement_points_in_scope`
+    is the number a page must show beside a link to the scope toggle. Marking scope automatically
+    would pull every vsys a Panorama reports into an engagement nobody contracted for; it is an
+    engagement decision with an operator-facing control already.
+    """
+    from optivedge_integrations.integrations.lifecycle import NormalizationRefused
+    from optivedge_integrations.integrations.scripted_collection.ingest import BundleError
+
+    results: list[PANOSBundleStationIngest] = []
+    for station in bundle.stations:
+        # ONE STATION'S FAILURE DOES NOT ERASE ANOTHER'S REPORT. The stations commit separately,
+        # so by the time a second one is refused the first is already in the database - raising
+        # out of the loop would leave that estate landed with the operator told only about the
+        # refusal. Each station reports its own outcome instead.
+        try:
+            results.append(_ingest_one_station(bundle, station, normalize=normalize))
+        except (BundleError, NormalizationRefused) as exc:
+            results.append(PANOSBundleStationIngest(
+                management_station=None, station_created=False, error=str(exc)))
+    return results
+
+
+def _ingest_one_station(bundle, station, *, normalize: bool) -> PANOSBundleStationIngest:
+    """One station's replay. See `ingest_collection_bundle` for the order and why it is that."""
+    from optivedge_integrations.integrations.device_group_bindings import (
+        rebuild_device_group_bindings)
+    from optivedge_integrations.integrations.lifecycle import begin_normalization
+    from optivedge_integrations.integrations.scripted_collection.ingest import (
+        SCOPE_APPLIANCE,
+        SCOPE_STATION,
+        SCOPE_VSYS,
+    )
+    from optivedge_integrations.integrations.search_vocabulary.security_rules import (
+        rebuild_security_rule_search_vocabulary)
+
+    existing = ManagementStation.objects.filter(hostname=station.hostname).exists()
+    # ONE TRANSACTION FOR RESOLVE-AND-ANNOUNCE, so a refusal leaves NOTHING behind. The signal's
+    # whole contract is that a receiver can stop this before anything changes, and creating the
+    # station first would break it for the case the signal exists to cover: a findings run reading
+    # the rows this is about to rewrite.
+    with transaction.atomic():
+        management_station = _bundle_station(bundle, station)
+        begin_normalization(management_station)
+
+    run = IntegrationRun.objects.create(
+        management_station=management_station,
+        run_scope=IntegrationRun.SCOPE_STATION,
+        status=IntegrationRun.STATUS_RUNNING,
+    )
+    items = [i for i in bundle.items if i.station_folder == station.folder]
+    IntegrationEvent.objects.create(
+        management_station=management_station, run=run,
+        level=IntegrationEvent.LEVEL_INFO, stage="",
+        reason=BUNDLE_INGEST_RUN_REASON,
+        message=(f"Ingesting a collection bundle for {station.hostname}: "
+                 f"{len(items)} collected file(s)."),
+    )
+    result = PANOSBundleStationIngest(
+        management_station=management_station, station_created=not existing, run=run)
+    folder = station.folder
+
+    # A RUN THAT IS NEVER CLOSED LOCKS EVERY FINDINGS RUN ON EVERY STATION until the server
+    # restarts: `integration_work_in_progress()` is a RUNNING-run existence check across the whole
+    # deployment, and `close_interrupted_runs` only fires on `server_started`. The transaction
+    # rolls the DATA back on a crash; nothing rolls the run back, so it is closed here by hand -
+    # the same thing the live collection and renormalize threads do in their own `except`.
+    try:
+        with transaction.atomic():
+            # 1. The station's own two files, persisted and normalized, inventory before
+            #    hierarchy, because the hierarchy's tree hangs off device groups the inventory
+            #    named.
+            for item in sorted(
+                (i for i in items if i.scope == SCOPE_STATION),
+                key=lambda i: 0 if i.file_name == "show_devices_all" else 1,
+            ):
+                try:
+                    collected = bundle.response_for(item)
+                    persist_collected_response(
+                        management_station, collected, collected_at=item.collected_at)
+                    if collected.source_type == DG_HIERARCHY_SOURCE_TYPE:
+                        normalize_show_dg_hierarchy(management_station, collected)
+                    else:
+                        normalize_collected_response(management_station, collected)
+                    result.station_snapshots.append(collected.source_type)
+                except Exception as exc:
+                    result.item_failures.append((item.path, str(exc)))
+
+            by_serial = {
+                appliance.serial_number: appliance
+                for appliance in Appliance.objects.filter(management_station=management_station)
+            }
+
+            index = {}
+            for item in items:
+                if item.scope == SCOPE_APPLIANCE:
+                    index[(folder, item.serial, item.file_name)] = item
+                elif item.scope == SCOPE_VSYS:
+                    index[(folder, item.serial, item.vsys_name, item.file_name)] = item
+
+            # 2. Everything the appliance itself owns. `show_pushed_shared_policy` sits in the
+            #    same folder but belongs to a GROUP, so it is held back for step 3.
+            for item in items:
+                if item.scope != SCOPE_APPLIANCE:
+                    continue
+                if item.file_name == "show_pushed_shared_policy":
+                    continue
+                appliance = by_serial.get(item.serial)
+                if appliance is None:
+                    if item.serial not in result.serials_without_an_appliance:
+                        result.serials_without_an_appliance.append(item.serial)
+                    continue
+                try:
+                    collected = bundle.response_for(item)
+                    persist_appliance_collected_response(
+                        appliance, collected, collected_at=item.collected_at)
+                    result.appliance_snapshots.append((item.serial, collected.source_type))
+                except Exception as exc:
+                    result.item_failures.append((item.path, str(exc)))
+
+            result.serials_without_a_merged_config = sorted(
+                serial for serial in by_serial
+                if (folder, serial, "show_config_merged") not in index)
+
+            # 3. The pushed policy, one copy per owner.
+            for group in ApplianceGroup.objects.filter(
+                    management_station=management_station).order_by("name"):
+                members = list(group.appliances.order_by("hostname", "serial_number", "pk"))
+                try:
+                    preferred = resolve_group_collection_appliance(group)
+                    members = [preferred] + [m for m in members if m.pk != preferred.pk]
+                except ValueError:
+                    pass
+                item, serial = _pushed_copy(
+                    index, folder, members, "show_pushed_shared_policy")
+                if item is None:
+                    result.groups_without_a_pushed_copy.append(group.name)
+                    continue
+                try:
+                    collected = bundle.response_for(item)
+                    persist_appliance_group_collected_response(
+                        group, collected, collected_at=item.collected_at)
+                    result.group_snapshots.append((group.name, serial))
+                except Exception as exc:
+                    result.item_failures.append((item.path, str(exc)))
+
+            for point in EnforcementPoint.objects.filter(
+                    management_station=management_station).order_by("vsys_name", "pk"):
+                members = [node.appliance for node in point.nodes.select_related("appliance")]
+                if point.appliance is not None:
+                    members = [point.appliance] + [m for m in members
+                                                   if m.pk != point.appliance.pk]
+                elif point.appliance_group is not None:
+                    members += [m for m in point.appliance_group.appliances.order_by(
+                        "hostname", "serial_number", "pk") if m not in members]
+                try:
+                    preferred = resolve_enforcement_point_collection_appliance(point)
+                    members = [preferred] + [m for m in members if m.pk != preferred.pk]
+                except ValueError:
+                    pass
+                item, serial = _pushed_copy(
+                    index, folder, members, "show_pushed_shared_policy_vsys",
+                    vsys_name=point.vsys_name)
+                if item is None:
+                    result.points_without_a_pushed_copy.append(str(point))
+                    continue
+                try:
+                    collected = bundle.response_for(item)
+                    persist_enforcement_point_collected_response(
+                        point, collected, collected_at=item.collected_at)
+                    result.vsys_snapshots.append((str(point), point.vsys_name, serial))
+                except Exception as exc:
+                    result.item_failures.append((item.path, str(exc)))
+
+            result.appliances_discovered = Appliance.objects.filter(
+                management_station=management_station).count()
+            result.appliance_groups_discovered = ApplianceGroup.objects.filter(
+                management_station=management_station).count()
+            points = EnforcementPoint.objects.filter(management_station=management_station)
+            result.enforcement_points_discovered = points.count()
+            result.enforcement_points_in_scope = points.filter(in_scope=True).count()
+
+            # 4. The same tail the live collection has - ALL THREE STEPS OF IT. Skipped when
+            #    nothing is in scope: the renormalize would be a no-op and the two rebuilds would
+            #    clear what a previous live collection built, which is a worse answer than leaving
+            #    it alone.
+            if normalize and result.enforcement_points_in_scope:
+                result.renormalization = renormalize_in_scope_configuration(management_station)
+                result.normalization_failures = _renormalization_failures(result.renormalization)
+                rebuilt = rebuild_device_group_bindings(management_station)
+                result.device_group_bindings = rebuilt.binding_count
+                # NOT OPTIONAL, AND NOT COVERED BY THE RENORMALIZE. Both live paths rebuild this
+                # right here - after a station collection (because a station collected on its own
+                # used to leave the search grounding stale) and after a renormalize (because the
+                # rules it just rewrote are what the grounding is built from). For a
+                # scripted-collection estate an ingest is the ONLY way in, so skipping it would
+                # leave the assessment's rule search with nothing for this station until somebody
+                # happened to press Renormalize.
+                vocabulary = rebuild_security_rule_search_vocabulary(management_station)
+                result.search_vocabulary_entries = vocabulary.created_entry_count
+    except Exception as exc:
+        IntegrationEvent.objects.create(
+            management_station=management_station, run=run,
+            level=IntegrationEvent.LEVEL_ERROR, stage="", reason=BUNDLE_INGEST_GAP_REASON,
+            message=f"The ingest stopped and nothing was written: {exc}")
+        run.status = IntegrationRun.STATUS_FAILED
+        run.completed_at = timezone.now()
+        run.save(update_fields=["status", "completed_at"])
+        raise
+
+    _close_bundle_ingest_run(result)
+    return result
+
+
+def _renormalization_failures(renormalized) -> list[tuple[str, str]]:
+    """Every failure the renormalize reported, read from its `*_failures` fields generically.
+
+    GENERIC ON PURPOSE. `PANOSInScopeRenormalizationResult` carries a dozen-odd failure lists and
+    gains one whenever a normalizer is added; a hand-written list of the ones worth reporting is a
+    list that silently stops being complete. Reading the fields means a new normalizer's failures
+    reach the events tab the day it ships.
+    """
+    out: list[tuple[str, str]] = []
+    for f in dataclasses.fields(renormalized):
+        if not f.name.endswith("_failures"):
+            continue
+        for failure in getattr(renormalized, f.name, None) or []:
+            reason = "".join(part.title() for part in f.name[: -len("_failures")].split("_"))
+            text = getattr(failure, "error_text", None) or str(failure)
+            point = getattr(failure, "enforcement_point", None)
+            out.append((f"{reason}NormalizationFailed",
+                        f"{point}: {text}" if point is not None else text))
+    return out
+
+
+def _close_bundle_ingest_run(result: PANOSBundleStationIngest) -> None:
+    """Write what landed and what did not, then close the run.
+
+    PARTIAL RATHER THAN SUCCEEDED whenever anything was left behind - an unreadable file, an owner
+    with no pushed copy, a serial the inventory does not place, an appliance with no merged config,
+    or a normalizer that failed. A gap that is described is a different thing from a gap that is
+    silent, and this is where every gap reaches the station's events tab.
+    """
+    station = result.management_station
+    events: list[tuple[str, str, str]] = []
+    for path, error in result.item_failures:
+        events.append((IntegrationEvent.LEVEL_ERROR, BUNDLE_INGEST_GAP_REASON,
+                       f"{path}: {error}"))
+    for reason, message in result.normalization_failures:
+        events.append((IntegrationEvent.LEVEL_ERROR, reason, message))
+    for name in result.groups_without_a_pushed_copy:
+        events.append((IntegrationEvent.LEVEL_WARNING, BUNDLE_INGEST_GAP_REASON,
+                       f"{name} has no pushed-policy file in the bundle, from any member."))
+    for name in result.points_without_a_pushed_copy:
+        events.append((IntegrationEvent.LEVEL_WARNING, BUNDLE_INGEST_GAP_REASON,
+                       f"{name} has no pushed vsys-policy file in the bundle."))
+    for serial in result.serials_without_a_merged_config:
+        events.append((
+            IntegrationEvent.LEVEL_WARNING, BUNDLE_INGEST_GAP_REASON,
+            f"{serial} is in the station inventory but the bundle holds no configuration for it, "
+            f"so nothing about how it is configured has been assessed."))
+    for serial in result.serials_without_an_appliance:
+        events.append((IntegrationEvent.LEVEL_WARNING, BUNDLE_INGEST_GAP_REASON,
+                       f"{serial} was collected but the station inventory does not place it."))
+    if not result.enforcement_points_in_scope:
+        events.append((
+            IntegrationEvent.LEVEL_WARNING, BUNDLE_INGEST_GAP_REASON,
+            f"{result.enforcement_points_discovered} enforcement point(s) discovered and none in "
+            f"scope, so no configuration was normalized."))
+    IntegrationEvent.objects.bulk_create([
+        IntegrationEvent(management_station=station, run=result.run, level=level, stage="",
+                         reason=reason, message=message)
+        for level, reason, message in events
+    ])
+    IntegrationEvent.objects.create(
+        management_station=station, run=result.run, level=IntegrationEvent.LEVEL_INFO, stage="",
+        reason=BUNDLE_INGEST_DONE_REASON,
+        message=(f"{result.appliances_discovered} appliance(s), "
+                 f"{result.appliance_groups_discovered} group(s), "
+                 f"{result.enforcement_points_discovered} enforcement point(s); "
+                 f"{len(result.appliance_snapshots)} appliance snapshot(s), "
+                 f"{len(result.group_snapshots)} pushed-policy snapshot(s), "
+                 f"{len(result.vsys_snapshots)} pushed vsys-policy snapshot(s)."),
+    )
+    failed = bool(result.item_failures) or bool(result.normalization_failures)
+    result.run.status = (IntegrationRun.STATUS_PARTIAL if failed
+                         else IntegrationRun.STATUS_SUCCEEDED)
+    result.run.completed_at = timezone.now()
+    result.run.save(update_fields=["status", "completed_at"])

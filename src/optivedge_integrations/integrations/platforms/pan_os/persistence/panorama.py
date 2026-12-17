@@ -7,6 +7,8 @@ rules into generic PAN-OS snapshot persistence helpers.
 
 from __future__ import annotations
 
+from datetime import datetime
+
 from optivedge_integrations.integrations.models import ManagementStation
 from optivedge_integrations.integrations.platforms.pan_os.collectors.types import PANOSCollectedResponse
 from optivedge_integrations.integrations.platforms.pan_os.persistence.common import (
@@ -18,13 +20,19 @@ from optivedge_integrations.integrations.platforms.pan_os.persistence.common imp
 def persist_show_managed_devices(
     management_station: ManagementStation,
     collected: PANOSCollectedResponse,
+    *,
+    collected_at: datetime | None = None,
 ) -> PANOSPersistedCollection:
-    return persist_management_station_snapshot(management_station, collected)
+    return persist_management_station_snapshot(
+        management_station, collected, collected_at=collected_at)
 
 
 def persist_show_dg_hierarchy(
     management_station: ManagementStation,
     collected: PANOSCollectedResponse,
+    *,
+    collected_at: datetime | None = None,
 ) -> PANOSPersistedCollection:
     """The device-group hierarchy is station-scoped, like the managed-device inventory."""
-    return persist_management_station_snapshot(management_station, collected)
+    return persist_management_station_snapshot(
+        management_station, collected, collected_at=collected_at)

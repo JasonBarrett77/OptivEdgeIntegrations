@@ -23825,3 +23825,910 @@ class RenormalizeRederivesResolvedContentTests(TestCase):
             ).count(),
             1,
         )
+
+
+class _CollectionBundleFixture:
+    """Builds a real bundle: a .zip, a manifest, and XML the device would have sent.
+
+    A MIXIN RATHER THAN A BASE TEST CLASS. Subclassing a TestCase to reuse its builders re-runs
+    every one of its tests under each subclass, which is how a 23-test suite silently becomes 69.
+    """
+
+    SERIAL_A = "001111111111"
+    SERIAL_B = "002222222222"
+    HOSTNAME = "panorama.scripted:8443"
+    #: The folder the script derives from that hostname. DIFFERENT FROM IT ON PURPOSE, and it has
+    #: to be: `Get-StationFolderName` strips the colon, so a fixture where the two are equal
+    #: cannot catch an ingest that takes the station's hostname from the folder name.
+    FOLDER = "panorama.scripted_8443"
+    COLLECTED = "2026-11-03T15:37:36Z"
+
+    # --- building a bundle ---------------------------------------------------------------
+
+    @staticmethod
+    def _xml(result):
+        """A PAN-OS reply envelope, serialized the way the device would have sent it."""
+        import xmltodict
+
+        return xmltodict.unparse(
+            {"response": {"@status": "success", "result": result}}).encode("utf-8")
+
+    def _device_entry(self, serial, *, peer=None, state="", vsys=("vsys1",)):
+        entry = {
+            "@name": serial,
+            "serial": serial,
+            "hostname": f"fw-{serial[-2:]}",
+            "connected": "yes",
+            "vsys": {"entry": [{"@name": v, "display-name": v} for v in vsys]},
+        }
+        if peer:
+            entry["ha"] = {"state": state, "peer": {"serial": peer}}
+        return entry
+
+    def _bundle_bytes(self, files, *, items=None, stations=None, schema_version=1,
+                      root="", manifest_overrides=None):
+        """A .zip holding `files` (served path -> bytes) and a manifest describing them.
+
+        Manifest paths are written WITH BACKSLASHES, because `Join-Path` does and
+        `CreateFromDirectory` does not - the mismatch that would otherwise resolve nothing.
+        """
+        import io
+        import json
+        import zipfile
+
+        if items is None:
+            items = [
+                {
+                    "key": f"{self.HOSTNAME}|item|{index}",
+                    "status": "ok",
+                    "path": path.replace("/", "\\"),
+                    "collected_at": self.COLLECTED,
+                    "bytes": len(data),
+                }
+                for index, (path, data) in enumerate(files.items())
+            ]
+        if stations is None:
+            stations = [{"hostname": self.HOSTNAME,
+                         "folder": f"stations\\{self.FOLDER}",
+                         "serials": [self.SERIAL_A, self.SERIAL_B]}]
+        manifest = {
+            "schema_version": schema_version,
+            "script_version": "1.0.0",
+            "generated_by": "Collect-OptivEdgeConfiguration.ps1",
+            "collected_on": "CUSTOMER-PC",
+            "started_at": self.COLLECTED,
+            "finished_at": "2026-11-03T15:42:00Z",
+            "stations": stations,
+            "items": items,
+        }
+        manifest.update(manifest_overrides or {})
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr(f"{root}manifest.json", json.dumps(manifest))
+            for path, data in files.items():
+                archive.writestr(f"{root}{path}", data)
+        buffer.seek(0)
+        return buffer
+
+    def _files(self, *, devices=None, serials=None, extra=None, drop=()):
+        base = f"stations/{self.FOLDER}"
+        if devices is None:
+            devices = [self._device_entry(self.SERIAL_A), self._device_entry(self.SERIAL_B)]
+        files = {
+            f"{base}/station/show_devices_all.xml": self._xml({"devices": {"entry": devices}}),
+            f"{base}/station/show_dg_hierarchy.xml": self._xml(
+                {"dg-hierarchy": {"dg": [{"@name": "prod-west-2", "@dg_id": "16"}]}}),
+        }
+        for serial in (serials if serials is not None else [self.SERIAL_A, self.SERIAL_B]):
+            d = f"{base}/appliance/{serial}"
+            files[f"{d}/show_config_merged.xml"] = self._xml(
+                {"config": {"devices": {"entry": [{"@name": "localhost.localdomain"}]}}})
+            files[f"{d}/show_pushed_shared_policy.xml"] = self._xml(
+                {"policy": {"panorama": {"address": {"entry": [{"@name": f"a-{serial[-2:]}"}]}}}})
+            files[f"{d}/vsys/vsys1/show_pushed_shared_policy_vsys.xml"] = self._xml(
+                {"policy": {"panorama": {"vsys": {"entry": [{"@name": "vsys1"}]}}}})
+        files.update(extra or {})
+        for path in drop:
+            files.pop(path, None)
+        return files
+
+    def _ingest(self, files=None, **kwargs):
+        from optivedge_integrations.integrations.platforms.pan_os.flows import (
+            ingest_collection_bundle)
+        from optivedge_integrations.integrations.scripted_collection.ingest import open_bundle
+
+        files = self._files() if files is None else files
+        with open_bundle(self._bundle_bytes(files, **kwargs)) as bundle:
+            return ingest_collection_bundle(bundle)
+
+
+
+class CollectionBundleIngestTests(_CollectionBundleFixture, TestCase):
+    """Replaying a scripted-collection bundle into the snapshots the live path writes.
+
+    THE BUNDLE IS THE ONLY WAY INTO AN ESTATE THIS DEPLOYMENT CANNOT REACH, so every one of these
+    builds a real .zip with a real manifest and real XML and reads it back through `xmltodict` -
+    not a dict handed straight to persistence. The parse is half of what can go wrong:
+    `force_list`, the null result of a config read, and the bytes themselves.
+    """
+
+    # --- the station and its topology ----------------------------------------------------
+
+    def test_a_bundle_creates_the_station_and_the_whole_topology_under_it(self):
+        """PERSISTENCE ALONE CREATES NO TOPOLOGY. `persist_show_managed_devices` writes one
+        snapshot and nothing else; every Appliance, ApplianceGroup and EnforcementPoint row comes
+        from `normalize_show_managed_devices`. An ingest that only persisted would leave the
+        per-appliance replay with nothing to hang a snapshot off.
+        """
+        [result] = self._ingest()
+
+        station = ManagementStation.objects.get(hostname=self.HOSTNAME)
+        self.assertTrue(result.station_created)
+        self.assertEqual(station.station_type, ManagementStation.StationType.PAN_PANORAMA)
+        self.assertEqual(result.appliances_discovered, 2)
+        self.assertEqual(result.enforcement_points_discovered, 2)
+        self.assertEqual(
+            sorted(Appliance.objects.values_list("serial_number", flat=True)),
+            [self.SERIAL_A, self.SERIAL_B])
+
+    def test_the_station_hostname_comes_from_the_manifest_not_the_folder(self):
+        """`Get-StationFolderName` replaces everything outside `[A-Za-z0-9.\\-_]` with `_`, so an
+        IPv6-addressed Panorama sits in a folder called `2001_db8__1`. ManagementStation is unique
+        on hostname, so taking it from the folder would mint a second station for one estate the
+        first time anybody collected it live.
+        """
+        self.FOLDER = "2001_db8__1"
+        self.HOSTNAME = "2001:db8::1"
+        [result] = self._ingest()
+
+        self.assertEqual(result.management_station.hostname, "2001:db8::1")
+        self.assertFalse(ManagementStation.objects.filter(hostname="2001_db8__1").exists())
+
+    def test_a_firewall_station_is_refused_rather_than_silently_reinterpreted(self):
+        """`is_panorama_managed` reads `station_type` and nine normalizers gate on it. A Panorama
+        bundle landing on a firewall station would flip all nine without saying so."""
+        ManagementStation.objects.create(
+            hostname=self.HOSTNAME, station_type=ManagementStation.StationType.PAN_FIREWALL)
+
+        [result] = self._ingest()
+
+        self.assertIsNone(result.management_station)
+        self.assertIn("can only come from Panorama", result.error)
+        self.assertEqual(Snapshot.objects.count(), 0)
+        self.assertEqual(Appliance.objects.count(), 0)
+
+    def test_an_existing_panorama_station_is_reused(self):
+        existing = ManagementStation.objects.create(
+            hostname=self.HOSTNAME,
+            station_type=ManagementStation.StationType.PAN_PANORAMA)
+
+        [result] = self._ingest()
+
+        self.assertEqual(result.management_station.pk, existing.pk)
+        self.assertFalse(result.station_created)
+        self.assertEqual(ManagementStation.objects.filter(hostname=self.HOSTNAME).count(), 1)
+
+    # --- the thing that must not default -------------------------------------------------
+
+    def test_every_snapshot_carries_the_hour_the_device_answered(self):
+        """THE DEFECT THIS WOULD OTHERWISE SHIP WITH. Every reader orders `-collected_at, -pk`,
+        and three persist functions set `last_synced_at` from it. Defaulting to now would make a
+        six-week-old bundle outrank a live collection taken yesterday, silently and estate-wide.
+        """
+        self._ingest()
+
+        stamps = {s.collected_at.isoformat() for s in Snapshot.objects.all()}
+        self.assertEqual(stamps, {"2026-11-03T15:37:36+00:00"},
+                         "a snapshot is dated when the DEVICE answered, not when the row was written")
+        self.assertEqual(
+            {a.last_synced_at.isoformat() for a in Appliance.objects.all()},
+            {"2026-11-03T15:37:36+00:00"})
+
+    def test_a_per_item_timestamp_is_honoured_per_item(self):
+        """The manifest dates each reply separately, and a long collection spans hours."""
+        files = self._files()
+        paths = list(files)
+        items = []
+        for index, path in enumerate(paths):
+            items.append({
+                "key": f"k{index}", "status": "ok", "path": path.replace("/", "\\"),
+                "collected_at": f"2026-11-03T1{index % 9}:00:00Z", "bytes": len(files[path])})
+        self._ingest(files, items=items)
+
+        hours = sorted({s.collected_at.hour for s in Snapshot.objects.all()})
+        self.assertGreater(len(hours), 1, "each item keeps its own hour")
+
+    # --- the manifest as the contract ------------------------------------------------------
+
+    def test_windows_separated_manifest_paths_resolve_to_zip_entries(self):
+        """`Join-Path` writes `stations\\host\\...` and `CreateFromDirectory` writes forward
+        slashes. Without normalising, the manifest resolves NOTHING, on every bundle ever made."""
+        [result] = self._ingest()
+
+        self.assertEqual(result.item_failures, [])
+        self.assertGreater(Snapshot.objects.count(), 0)
+
+    def test_an_item_the_manifest_did_not_mark_ok_is_never_read(self):
+        """A `failed` item's file is deleted by the script; an `error` item's file STAYS, holding
+        a PAN-OS error envelope. Walking the tree would persist that as configuration."""
+        from optivedge_integrations.integrations.scripted_collection.ingest import open_bundle
+
+        files = self._files()
+        bad = f"stations/{self.FOLDER}/appliance/{self.SERIAL_A}/show_masterkey_properties.xml"
+        files[bad] = b"<response status=\"error\"><msg>not connected</msg></response>"
+        items = [{"key": f"k{i}", "status": "ok", "path": p.replace("/", "\\"),
+                  "collected_at": self.COLLECTED, "bytes": len(files[p])}
+                 for i, p in enumerate(files) if p != bad]
+        items.append({"key": "kbad", "status": "error", "path": bad.replace("/", "\\"),
+                      "collected_at": self.COLLECTED, "bytes": len(files[bad]),
+                      "message": "not connected"})
+
+        with open_bundle(self._bundle_bytes(files, items=items)) as bundle:
+            self.assertEqual(len(bundle.skipped), 1)
+            self.assertEqual(bundle.skipped[0].message, "not connected")
+            self.assertNotIn("show_masterkey_properties",
+                             [i.file_name for i in bundle.items])
+
+    def test_a_truncated_file_is_refused_rather_than_parsed(self):
+        """The script's success test reads only the first 512 bytes, so a 40 MB merged config cut
+        short by a full disk is recorded `ok` on its header. The manifest's byte count is the only
+        thing that can catch it."""
+        from optivedge_integrations.integrations.scripted_collection.ingest import (
+            BundleError, open_bundle)
+
+        files = self._files()
+        path = f"stations/{self.FOLDER}/appliance/{self.SERIAL_A}/show_config_merged.xml"
+        items = [{"key": f"k{i}", "status": "ok", "path": p.replace("/", "\\"),
+                  "collected_at": self.COLLECTED,
+                  "bytes": len(files[p]) + (900 if p == path else 0)}
+                 for i, p in enumerate(files)]
+
+        with open_bundle(self._bundle_bytes(files, items=items)) as bundle:
+            item = next(i for i in bundle.items if i.file_name == "show_config_merged")
+            with self.assertRaises(BundleError) as caught:
+                bundle.response_for(item)
+        self.assertIn("truncated", str(caught.exception))
+
+    def test_an_archive_without_a_manifest_is_refused(self):
+        from optivedge_integrations.integrations.scripted_collection.ingest import (
+            BundleError, open_bundle)
+        import io
+        import zipfile
+
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w") as archive:
+            archive.writestr("something.xml", "<response/>")
+        buffer.seek(0)
+
+        with self.assertRaises(BundleError) as caught:
+            open_bundle(buffer)
+        self.assertIn("not a collection bundle", str(caught.exception))
+
+    def test_an_unknown_schema_version_is_refused_rather_than_guessed_at(self):
+        from optivedge_integrations.integrations.scripted_collection.ingest import BundleError
+
+        with self.assertRaises(BundleError) as caught:
+            self._ingest(schema_version=99)
+        self.assertIn("schema version", str(caught.exception))
+
+    def test_a_hand_rezipped_bundle_with_one_wrapping_folder_still_reads(self):
+        """`CreateFromDirectory(..., includeBaseDirectory: $false)` writes members at the root,
+        but a customer who re-zips the folder themselves produces one wrapping directory."""
+        [result] = self._ingest(root="OptivEdge-Collection/")
+
+        self.assertEqual(result.item_failures, [])
+        self.assertEqual(result.appliances_discovered, 2)
+
+    # --- the parse ---------------------------------------------------------------------
+
+    def test_a_single_entry_node_arrives_as_a_list(self):
+        """`force_list=("entry", "member")` is imported from the session rather than retyped. Parse
+        without it and every normalizer that walks a list gets a dict for a one-entry node."""
+        from optivedge_integrations.integrations.scripted_collection.ingest import open_bundle
+
+        files = self._files(devices=[self._device_entry(self.SERIAL_A)])
+        with open_bundle(self._bundle_bytes(files)) as bundle:
+            item = next(i for i in bundle.items if i.file_name == "show_devices_all")
+            response = bundle.response_for(item)
+
+        entries = response.response["response"]["result"]["devices"]["entry"]
+        self.assertIsInstance(entries, list)
+        self.assertEqual(len(entries), 1)
+
+    def test_a_config_read_that_matched_nothing_becomes_an_empty_payload(self):
+        """An xpath matching nothing returns `<result/>`, which parses to None, and the snapshot's
+        payload is NOT NULL. Measured on the PA-VM, which has no predefined
+        ssl-tls-service-profile at all; three of the bundle's eight per-appliance commands are
+        config reads, so without the rewrite the first such appliance crashes the ingest."""
+        base = f"stations/{self.FOLDER}/appliance/{self.SERIAL_A}"
+        files = self._files(extra={
+            f"{base}/config_predefined_certificates.xml":
+                b"<response status=\"success\"><result/></response>"})
+        [result] = self._ingest(files)
+
+        self.assertEqual(result.item_failures, [])
+        snapshot = Snapshot.objects.get(source_type="config_predefined_certificates")
+        self.assertEqual(snapshot.payload, {})
+
+    def test_the_file_names_map_to_the_collectors_own_source_types(self):
+        """Two differ, and both are invisible until a normalizer reads nothing: the bundle writes
+        `show_config_merged.xml` where the live source type is `show_merged_config`, and
+        `show_devices_all.xml` where it is `show_managed_devices`."""
+        from optivedge_integrations.integrations.platforms.pan_os.collectors.managed_devices import (
+            MANAGED_DEVICES_SOURCE_TYPE)
+        from optivedge_integrations.integrations.scripted_collection.ingest import BUNDLE_COMMANDS
+
+        self.assertEqual(BUNDLE_COMMANDS["show_config_merged"].source_type, "show_merged_config")
+        self.assertEqual(
+            BUNDLE_COMMANDS["show_devices_all"].source_type, MANAGED_DEVICES_SOURCE_TYPE)
+
+    def test_the_commands_in_the_mapping_are_the_collectors_own_strings(self):
+        """Retyping them here would let a collector's command change without this noticing."""
+        from optivedge_integrations.integrations.platforms.pan_os.collectors.merged_config import (
+            SHOW_MERGED_CONFIG_COMMAND)
+        from optivedge_integrations.integrations.platforms.pan_os.collectors.predefined import (
+            PREDEFINED_CERTIFICATE_XPATH)
+        from optivedge_integrations.integrations.scripted_collection.ingest import BUNDLE_COMMANDS
+
+        self.assertEqual(
+            BUNDLE_COMMANDS["show_config_merged"].command_xml, SHOW_MERGED_CONFIG_COMMAND)
+        self.assertEqual(
+            BUNDLE_COMMANDS["config_predefined_certificates"].xpath, PREDEFINED_CERTIFICATE_XPATH)
+
+    # --- one copy per owner ---------------------------------------------------------------
+
+    def test_an_ha_pair_gets_one_pushed_policy_snapshot_not_one_per_member(self):
+        """The script asks every serial because it has no concept of an appliance group; the group
+        has one row. Writing both copies would make the winner whichever serial the script reached
+        last - the order the customer typed serials into the scope file."""
+        # HOSTNAMES DELIBERATELY FIGHT THE ALPHABET. `_pushed_copy`'s fallback ordering is
+        # `order_by("hostname", ...)`, so with the fixture's default `fw-11`/`fw-22` the active
+        # member sorts first anyway and this assertion would pass with
+        # `resolve_group_collection_appliance` deleted outright. Naming the ACTIVE member `zzz-`
+        # is what makes the test prove the resolver was consulted.
+        devices = [
+            self._device_entry(self.SERIAL_A, peer=self.SERIAL_B, state="active"),
+            self._device_entry(self.SERIAL_B, peer=self.SERIAL_A, state="passive")]
+        devices[0]["hostname"] = "zzz-active"
+        devices[1]["hostname"] = "aaa-passive"
+        [result] = self._ingest(self._files(devices=devices))
+
+        self.assertEqual(result.appliance_groups_discovered, 1)
+        self.assertEqual(Snapshot.objects.filter(
+            source_type="show_pushed_shared_policy").count(), 1)
+        self.assertEqual(len(result.group_snapshots), 1)
+        self.assertEqual(result.group_snapshots[0][1], self.SERIAL_A,
+                         "the active member's copy is the one that is kept, not the first by name")
+
+    def test_the_pushed_copy_falls_back_when_the_preferred_member_was_skipped(self):
+        """Not theoretical: the script SKIPS a device the station reports as not connected while
+        `show devices all` still lists it, so the group's active member can be exactly the one with
+        no folder in the bundle, while its peer's copy sits there."""
+        files = self._files(
+            devices=[self._device_entry(self.SERIAL_A, peer=self.SERIAL_B, state="active"),
+                     self._device_entry(self.SERIAL_B, peer=self.SERIAL_A, state="passive")],
+            serials=[self.SERIAL_B])
+        [result] = self._ingest(files)
+
+        self.assertEqual(len(result.group_snapshots), 1)
+        self.assertEqual(result.group_snapshots[0][1], self.SERIAL_B,
+                         "the peer's copy answers when the active member has no folder")
+        self.assertEqual(result.groups_without_a_pushed_copy, [])
+
+    def test_an_owner_with_no_copy_at_all_is_named_rather_than_passed_over(self):
+        files = self._files(drop=(
+            f"stations/{self.FOLDER}/appliance/{self.SERIAL_A}/show_pushed_shared_policy.xml",
+            f"stations/{self.FOLDER}/appliance/{self.SERIAL_B}/show_pushed_shared_policy.xml"))
+        [result] = self._ingest(files)
+
+        self.assertEqual(len(result.groups_without_a_pushed_copy), 2)
+        self.assertEqual(result.group_snapshots, [])
+
+    def test_a_serial_the_station_inventory_does_not_place_is_reported(self):
+        """The script collects what the scope file names even when the inventory never listed it."""
+        files = self._files(devices=[self._device_entry(self.SERIAL_A)],
+                            serials=[self.SERIAL_A, self.SERIAL_B])
+        [result] = self._ingest(files)
+
+        self.assertEqual(result.serials_without_an_appliance, [self.SERIAL_B])
+
+    # --- scope ----------------------------------------------------------------------------
+
+    def test_nothing_is_marked_in_scope_and_the_result_says_so(self):
+        """`EnforcementPoint.in_scope` defaults false and the renormalize filters on it, so a fresh
+        station normalizes nothing. Auto-scoping would pull every vsys a Panorama reports into an
+        engagement nobody contracted for - it is an operator decision with its own control."""
+        [result] = self._ingest()
+
+        self.assertEqual(result.enforcement_points_in_scope, 0)
+        self.assertEqual(result.enforcement_points_discovered, 2)
+        self.assertIsNone(result.renormalization,
+                          "a renormalize over nothing in scope is not run at all")
+
+    def test_a_second_ingest_after_scoping_normalizes(self):
+        """The two-step the page describes: ingest, choose scope, ingest or renormalize again."""
+        self._ingest()
+        EnforcementPoint.objects.update(in_scope=True)
+
+        [result] = self._ingest()
+
+        self.assertEqual(result.enforcement_points_in_scope, 2)
+        self.assertIsNotNone(result.renormalization)
+        self.assertIsNotNone(result.device_group_bindings,
+                             "the bindings rebuild is not optional - Renormalize does not do it")
+
+    def test_a_refused_normalization_stops_the_ingest_before_a_row_changes(self):
+        """Every path that normalizes announces itself first, and a receiver's refusal is what the
+        operator is shown."""
+        from optivedge_integrations.integrations.lifecycle import (
+            NormalizationRefused, normalization_starting)
+
+        def refuse(**kwargs):
+            raise NormalizationRefused("an assessment run is reading these rows")
+
+        normalization_starting.connect(refuse)
+        try:
+            [result] = self._ingest()
+        finally:
+            normalization_starting.disconnect(refuse)
+
+        self.assertEqual(result.error, "an assessment run is reading these rows")
+        self.assertEqual(Snapshot.objects.count(), 0)
+        self.assertEqual(
+            ManagementStation.objects.count(), 0,
+            "the signal's contract is that a refusal stops this BEFORE anything changes, and the "
+            "station row is a change")
+        self.assertEqual(IntegrationRun.objects.count(), 0)
+
+
+class CollectionBundleIngestRunTests(_CollectionBundleFixture, TestCase):
+    """The run and the events an ingest leaves behind.
+
+    An ingest rewrites the same normalized rows a collection does, and `integration_work_in_progress`
+    keys on a RUNNING run. Without one, an assessment findings run can read those rows mid-ingest
+    and compute findings from a half-written estate.
+    """
+
+    def test_a_running_run_covers_the_writes(self):
+        """Proved from INSIDE the ingest, by asking during the station step. Asserting a run exists
+        afterwards would pass just as well if it were opened at the end, which is the bug."""
+        from unittest.mock import patch
+
+        from optivedge_integrations.integrations.lifecycle import integration_work_in_progress
+        from optivedge_integrations.integrations.platforms.pan_os import flows
+
+        seen = []
+        real = flows.normalize_show_dg_hierarchy
+
+        def watching(*args, **kwargs):
+            seen.append(integration_work_in_progress())
+            return real(*args, **kwargs)
+
+        with patch.object(flows, "normalize_show_dg_hierarchy", watching):
+            self._ingest()
+
+        self.assertEqual(seen, [True],
+                         "a findings run must be able to see that an ingest is under way")
+
+    def test_the_run_closes_succeeded_and_says_what_landed(self):
+        [result] = self._ingest()
+
+        run = IntegrationRun.objects.get(pk=result.run.pk)
+        self.assertEqual(run.status, IntegrationRun.STATUS_SUCCEEDED)
+        self.assertIsNotNone(run.completed_at)
+        self.assertEqual(run.run_scope, IntegrationRun.SCOPE_STATION)
+        messages = [e.message for e in run.events.all()]
+        self.assertTrue(any("appliance snapshot" in m for m in messages))
+
+    def test_an_unreadable_file_closes_the_run_partial_and_names_it(self):
+        """PARTIAL rather than SUCCEEDED. A gap that is described is a different thing from a gap
+        that is silent, and the rest of the bundle still lands."""
+        files = self._files()
+        path = f"stations/{self.FOLDER}/appliance/{self.SERIAL_A}/show_config_merged.xml"
+        files[path] = b"<response status=\"success\"><result>not closed"
+        [result] = self._ingest(files)
+
+        run = IntegrationRun.objects.get(pk=result.run.pk)
+        self.assertEqual(run.status, IntegrationRun.STATUS_PARTIAL)
+        self.assertEqual(len(result.item_failures), 1)
+        self.assertTrue(run.events.filter(level=IntegrationEvent.LEVEL_ERROR).exists())
+        self.assertTrue(
+            Snapshot.objects.filter(source_type="show_merged_config").exists(),
+            "the other appliance's merged config still landed")
+
+    def test_the_absence_of_scope_is_an_event_not_only_a_number(self):
+        [result] = self._ingest()
+
+        messages = [e.message for e in result.run.events.all()]
+        self.assertTrue(any("none in scope" in m for m in messages))
+
+
+class CollectionScriptIngestPageTests(_CollectionBundleFixture, TestCase):
+    """The page: upload, preview, ingest."""
+
+    def setUp(self):
+        from django.contrib.auth import get_user_model
+
+        user = get_user_model().objects.create_user(
+            username="ingest-tester", password="x", is_staff=True, is_superuser=True)
+        self.client.force_login(user)
+
+    def _upload(self, files=None, **kwargs):
+        from django.core.files.uploadedfile import SimpleUploadedFile
+
+        buffer = self._bundle_bytes(self._files() if files is None else files, **kwargs)
+        return SimpleUploadedFile(
+            "collection.zip", buffer.getvalue(), content_type="application/zip")
+
+    def test_the_page_offers_the_upload(self):
+        response = self.client.get(reverse("collection_script"))
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, 'name="bundle"')
+        self.assertContains(response, "Read the manifest")
+
+    def test_the_download_form_still_works_without_an_action(self):
+        """The form that shipped before ingest existed posts a bare `client_name`."""
+        response = self.client.post(
+            reverse("collection_script"), {"client_name": "Contoso Manufacturing"})
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response["Content-Type"], "application/zip")
+
+    def test_a_preview_writes_nothing(self):
+        """The whole point of the two steps: an operator sees the hour the devices answered and
+        what a bundle cannot carry BEFORE any row exists."""
+        response = self.client.post(reverse("collection_script"), {
+            "action": "preview", "bundle": self._upload()})
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, self.HOSTNAME)
+        self.assertContains(response, "dated when the DEVICE answered")
+        self.assertEqual(ManagementStation.objects.count(), 0)
+        self.assertEqual(Snapshot.objects.count(), 0)
+
+    def test_a_preview_names_what_a_bundle_cannot_carry(self):
+        response = self.client.post(reverse("collection_script"), {
+            "action": "preview", "bundle": self._upload()})
+
+        self.assertContains(response, "show_high_availability_all")
+        self.assertContains(response, "cannot answer")
+
+    def test_an_unreadable_archive_is_reported_and_nothing_is_held(self):
+        from django.core.files.uploadedfile import SimpleUploadedFile
+
+        response = self.client.post(reverse("collection_script"), {
+            "action": "preview",
+            "bundle": SimpleUploadedFile("x.zip", b"not a zip at all")})
+
+        self.assertEqual(
+            [m.message for m in response.wsgi_request._messages],
+            ["this file is not a readable .zip archive"])
+        self.assertNotIn("collection_bundle", self.client.session)
+
+    def test_preview_then_ingest_lands_the_estate_and_goes_to_the_station(self):
+        self.client.post(reverse("collection_script"), {
+            "action": "preview", "bundle": self._upload()})
+
+        response = self.client.post(reverse("collection_script"), {"action": "ingest"})
+
+        station = ManagementStation.objects.get(hostname=self.HOSTNAME)
+        self.assertRedirects(
+            response, reverse("management_station_detail", kwargs={"pk": station.pk}),
+            fetch_redirect_response=False)
+        self.assertEqual(Appliance.objects.count(), 2)
+
+    def test_the_uploaded_file_is_not_left_on_disk_after_an_ingest(self):
+        self.client.post(reverse("collection_script"), {
+            "action": "preview", "bundle": self._upload()})
+        import os
+
+        held = self.client.session["collection_bundle"]["directory"]
+        self.assertTrue(os.path.exists(held))
+
+        self.client.post(reverse("collection_script"), {"action": "ingest"})
+
+        self.assertFalse(os.path.exists(held), "a customer's configuration is not left in /tmp")
+        self.assertNotIn("collection_bundle", self.client.session)
+
+    def test_ingesting_without_a_held_bundle_asks_for_the_file_again(self):
+        response = self.client.post(reverse("collection_script"), {"action": "ingest"})
+
+        self.assertTrue(any("no longer held" in m.message
+                            for m in response.wsgi_request._messages))
+        self.assertEqual(ManagementStation.objects.count(), 0)
+
+    def test_the_operator_is_told_that_nothing_is_in_scope_yet(self):
+        """An ingest that said only "succeeded" would read as a finished job."""
+        self.client.post(reverse("collection_script"), {
+            "action": "preview", "bundle": self._upload()})
+
+        response = self.client.post(reverse("collection_script"), {"action": "ingest"})
+
+        self.assertTrue(any("is in scope yet" in m.message
+                            for m in response.wsgi_request._messages))
+
+
+class CollectionBundleIngestGapTests(_CollectionBundleFixture, TestCase):
+    """The gaps a bundle can have, and the ones an ingest can create. Each of these was a real
+    defect found by review after the first build, so each is written to fail if it comes back."""
+
+    def test_a_crash_does_not_leave_a_run_running(self):
+        """A RUNNING run blocks EVERY findings run on EVERY station until the server restarts.
+        `integration_work_in_progress()` is a deployment-wide existence check and
+        `close_interrupted_runs` only fires on `server_started`, so an ingest that died without
+        closing its run would lock the assessment out for the rest of the day. The transaction
+        rolls the data back; nothing rolls the run back."""
+        from unittest.mock import patch
+
+        from optivedge_integrations.integrations.lifecycle import integration_work_in_progress
+        from optivedge_integrations.integrations.platforms.pan_os import flows
+
+        EnforcementPoint.objects.all().delete()
+        self._ingest()
+        EnforcementPoint.objects.update(in_scope=True)
+
+        def explode(*args, **kwargs):
+            raise RuntimeError("the database went away")
+
+        with patch.object(flows, "renormalize_in_scope_configuration", explode):
+            with self.assertRaises(RuntimeError):
+                self._ingest()
+
+        self.assertFalse(integration_work_in_progress(),
+                         "a crashed ingest must not lock out the assessment")
+        self.assertEqual(
+            list(IntegrationRun.objects.filter(status=IntegrationRun.STATUS_RUNNING)), [])
+        self.assertTrue(
+            IntegrationRun.objects.filter(status=IntegrationRun.STATUS_FAILED).exists())
+
+    def test_a_normalization_failure_is_reported_and_closes_the_run_partial(self):
+        """Every security rule on the station can fail to normalize. Reading only `item_failures`
+        would close the run SUCCEEDED and show one cheerful INFO line."""
+        from unittest.mock import patch
+
+        from optivedge_integrations.integrations.platforms.pan_os import flows
+
+        self._ingest()
+        EnforcementPoint.objects.update(in_scope=True)
+
+        def explode(*args, **kwargs):
+            raise RuntimeError("the rulebase could not be read")
+
+        with patch.object(flows, "normalize_enforcement_point_security_rules", explode):
+            [result] = self._ingest()
+
+        self.assertTrue(result.normalization_failures)
+        reasons = {r for r, _ in result.normalization_failures}
+        self.assertIn("SecurityRuleNormalizationFailed", reasons)
+        run = IntegrationRun.objects.get(pk=result.run.pk)
+        self.assertEqual(run.status, IntegrationRun.STATUS_PARTIAL)
+        self.assertTrue(run.events.filter(
+            level=IntegrationEvent.LEVEL_ERROR,
+            reason="SecurityRuleNormalizationFailed").exists())
+
+    def test_the_failure_reader_finds_every_failure_list_not_a_chosen_few(self):
+        """`PANOSInScopeRenormalizationResult` carries a dozen-odd `*_failures` fields and gains
+        one whenever a normalizer is added. A hand-written list of the ones worth reporting is a
+        list that silently stops being complete."""
+        import dataclasses as dc
+
+        from optivedge_integrations.integrations.platforms.pan_os.flows import (
+            PANOSInScopeRenormalizationResult, _renormalization_failures)
+
+        names = [f.name for f in dc.fields(PANOSInScopeRenormalizationResult)
+                 if f.name.endswith("_failures")]
+        self.assertGreater(len(names), 5, "the result really does carry many failure lists")
+
+        class _Failure:
+            error_text = "it failed"
+            enforcement_point = None
+
+        stub = type("Stub", (), {})()
+        for field_name in dc.fields(PANOSInScopeRenormalizationResult):
+            setattr(stub, field_name.name, [_Failure()] if field_name.name in names else [])
+        stub.__dataclass_fields__ = PANOSInScopeRenormalizationResult.__dataclass_fields__
+
+        failures = _renormalization_failures(stub)
+        self.assertEqual(len(failures), len(names),
+                         "every failure list reaches the events tab, not a chosen few")
+
+    def test_the_search_vocabulary_is_rebuilt_like_both_live_paths_do(self):
+        """For a scripted-collection estate an ingest is the ONLY way in, so skipping this would
+        leave the assessment's rule search with nothing for the station until somebody happened to
+        press Renormalize. Both live paths rebuild it in exactly this position."""
+        from unittest.mock import patch
+
+        from optivedge_integrations.integrations.search_vocabulary import security_rules
+
+        self._ingest()
+        EnforcementPoint.objects.update(in_scope=True)
+
+        with patch.object(
+            security_rules, "rebuild_security_rule_search_vocabulary",
+            wraps=security_rules.rebuild_security_rule_search_vocabulary,
+        ) as spy:
+            [result] = self._ingest()
+
+        self.assertEqual(spy.call_count, 1)
+        self.assertIsNotNone(result.search_vocabulary_entries)
+
+    def test_the_same_estate_under_a_second_name_is_refused(self):
+        """`show devices all` carries nothing naming the Panorama itself, so the hostname is
+        whatever the customer typed into the scope file. Appliance is unique on
+        (station, serial), so a second station mints a SECOND COPY of every appliance, group and
+        enforcement point, and one estate silently becomes two."""
+        self._ingest()
+        self.assertEqual(ManagementStation.objects.count(), 1)
+
+        self.HOSTNAME = "10.0.0.5"
+        [result] = self._ingest()
+
+        self.assertIsNone(result.management_station)
+        self.assertIn("already belong to", result.error)
+        self.assertIn("panorama.scripted:8443", result.error)
+        self.assertEqual(ManagementStation.objects.count(), 1)
+        self.assertEqual(Appliance.objects.count(), 2, "not four")
+
+    def test_an_inventory_device_with_no_files_is_named(self):
+        """The script skips a device Panorama reports as not connected while `show devices all`
+        still lists it. `normalize_show_managed_devices` then creates the Appliance row and stamps
+        `last_synced_at` from the inventory, so an appliance with NO configuration at all reads as
+        synced - and the merged config is what almost every control rests on."""
+        files = self._files(serials=[self.SERIAL_B])
+        [result] = self._ingest(files)
+
+        self.assertEqual(result.serials_without_a_merged_config, [self.SERIAL_A])
+        run = IntegrationRun.objects.get(pk=result.run.pk)
+        self.assertTrue(run.events.filter(
+            level=IntegrationEvent.LEVEL_WARNING,
+            message__contains="holds no configuration for it").exists())
+
+    def test_a_file_in_a_folder_no_station_names_is_reported_not_dropped(self):
+        """`state.json` persists per output folder across runs, so an operator who collects
+        station A, then edits the scope file down to station B and resumes into the same folder,
+        ships a manifest whose items still hold A's files while `stations` names only B. The
+        preview counts them, so the page would promise N files and fewer would land."""
+        from optivedge_integrations.integrations.scripted_collection.ingest import open_bundle
+
+        files = self._files()
+        stray = "stations/old-panorama/appliance/003333333333/show_config_merged.xml"
+        files[stray] = self._xml({"config": {}})
+
+        with open_bundle(self._bundle_bytes(files)) as bundle:
+            self.assertNotIn(stray, [i.path for i in bundle.items])
+            orphans = [i for i in bundle.skipped if i.status == "orphaned"]
+            self.assertEqual(len(orphans), 1)
+            self.assertIn("does not name", orphans[0].message)
+
+    def test_two_stations_land_separately_and_one_failing_does_not_erase_the_other(self):
+        """The stations commit separately, so by the time a second one is refused the first is
+        already in the database. Raising out of the loop would leave that estate landed with the
+        operator told only about the refusal."""
+        other = "panorama.second"
+        ManagementStation.objects.create(
+            hostname=other, station_type=ManagementStation.StationType.PAN_FIREWALL)
+
+        files = self._files()
+        files["stations/panorama.second/station/show_devices_all.xml"] = self._xml(
+            {"devices": {"entry": [self._device_entry("004444444444")]}})
+        stations = [
+            {"hostname": self.HOSTNAME, "folder": f"stations\\{self.FOLDER}",
+             "serials": [self.SERIAL_A, self.SERIAL_B]},
+            {"hostname": other, "folder": "stations\\panorama.second",
+             "serials": ["004444444444"]},
+        ]
+        results = self._ingest(files, stations=stations)
+
+        self.assertEqual(len(results), 2)
+        landed = [r for r in results if r.management_station is not None]
+        failed = [r for r in results if r.management_station is None]
+        self.assertEqual(len(landed), 1)
+        self.assertEqual(landed[0].management_station.hostname, self.HOSTNAME)
+        self.assertEqual(landed[0].appliances_discovered, 2)
+        self.assertIn("can only come from Panorama", failed[0].error)
+
+    def test_what_a_bundle_cannot_carry_is_held_to_the_collectors(self):
+        """That list is shown to operators on the page. The comment beside it claimed a test held
+        it to the collectors and no such test existed, which is how a list like this rots."""
+        from optivedge_integrations.integrations.scripted_collection.ingest import (
+            BUNDLE_SOURCE_TYPES, SOURCE_TYPES_A_BUNDLE_CANNOT_CARRY)
+
+        self.assertEqual(len(set(SOURCE_TYPES_A_BUNDLE_CANNOT_CARRY)),
+                         len(SOURCE_TYPES_A_BUNDLE_CANNOT_CARRY), "no duplicates")
+        self.assertEqual(set(SOURCE_TYPES_A_BUNDLE_CANNOT_CARRY) & BUNDLE_SOURCE_TYPES, set(),
+                         "nothing the bundle actually carries is listed as missing")
+
+        root = Path(__file__).resolve().parent / "platforms" / "pan_os"
+        corpus = "\n".join(
+            path.read_text() for path in root.rglob("*.py") if path.name != "flows.py")
+        unknown = [name for name in SOURCE_TYPES_A_BUNDLE_CANNOT_CARRY
+                   if f'"{name}"' not in corpus]
+        self.assertEqual(unknown, [],
+                         "every name here is a source type something in pan_os actually writes")
+
+
+class CollectionScriptIngestHygieneTests(_CollectionBundleFixture, TestCase):
+    """What the page leaves on disk."""
+
+    def setUp(self):
+        from django.contrib.auth import get_user_model
+
+        user = get_user_model().objects.create_user(
+            username="hygiene-tester", password="x", is_staff=True, is_superuser=True)
+        self.client.force_login(user)
+
+    def _upload(self):
+        from django.core.files.uploadedfile import SimpleUploadedFile
+
+        return SimpleUploadedFile(
+            "collection.zip", self._bundle_bytes(self._files()).getvalue(),
+            content_type="application/zip")
+
+    def test_an_abandoned_preview_is_swept_by_the_next_one(self):
+        """Closing the tab after a preview leaves a customer's ENTIRE raw configuration in the
+        temp area, and the session that made it can no longer reach it to clean it up."""
+        import os
+        import time
+
+        self.client.post(reverse("collection_script"), {
+            "action": "preview", "bundle": self._upload()})
+        abandoned = self.client.session["collection_bundle"]["directory"]
+        self.assertTrue(os.path.exists(abandoned))
+
+        # Age it past the sweep's cutoff, then abandon it the way a closed tab does.
+        old = time.time() - (25 * 60 * 60)
+        os.utime(abandoned, (old, old))
+        session = self.client.session
+        del session["collection_bundle"]
+        session.save()
+
+        self.client.post(reverse("collection_script"), {
+            "action": "preview", "bundle": self._upload()})
+
+        self.assertFalse(os.path.exists(abandoned))
+        self.assertTrue(
+            os.path.exists(self.client.session["collection_bundle"]["directory"]),
+            "the sweep must not take the preview that is running")
+
+    def test_an_ingest_is_refused_while_a_collection_is_running(self):
+        """Every other row-rewriting action checks this. Two of them at once interleave
+        delete-and-recreate on the same enforcement points."""
+        station = ManagementStation.objects.create(
+            hostname=self.HOSTNAME,
+            station_type=ManagementStation.StationType.PAN_PANORAMA)
+        run = IntegrationRun.objects.create(
+            management_station=station, run_scope=IntegrationRun.SCOPE_STATION,
+            status=IntegrationRun.STATUS_RUNNING)
+        IntegrationEvent.objects.create(
+            management_station=station, run=run, level=IntegrationEvent.LEVEL_INFO,
+            stage="", reason="InScopeRefreshStarted", message="collecting")
+
+        self.client.post(reverse("collection_script"), {
+            "action": "preview", "bundle": self._upload()})
+        response = self.client.post(reverse("collection_script"), {"action": "ingest"})
+
+        self.assertTrue(any("already running" in m.message
+                            for m in response.wsgi_request._messages))
+        self.assertEqual(Snapshot.objects.count(), 0)
+        self.assertIn("collection_bundle", self.client.session,
+                      "the upload is still held, so the operator need not choose it again")
+
+    def test_a_running_ingest_blocks_the_station_buttons_too(self):
+        """The guard has to work both ways: a live collection must not start on top of an
+        ingest either."""
+        from optivedge_integrations.integrations.platforms.pan_os.flows import (
+            BUNDLE_INGEST_RUN_REASON)
+        from optivedge_integrations.integrations.views import station_work_in_progress
+
+        station = ManagementStation.objects.create(
+            hostname=self.HOSTNAME,
+            station_type=ManagementStation.StationType.PAN_PANORAMA)
+        run = IntegrationRun.objects.create(
+            management_station=station, run_scope=IntegrationRun.SCOPE_STATION,
+            status=IntegrationRun.STATUS_RUNNING)
+        IntegrationEvent.objects.create(
+            management_station=station, run=run, level=IntegrationEvent.LEVEL_INFO,
+            stage="", reason=BUNDLE_INGEST_RUN_REASON, message="ingesting")
+
+        self.assertTrue(station_work_in_progress(station))

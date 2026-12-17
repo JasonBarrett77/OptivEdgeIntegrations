@@ -112,6 +112,127 @@
                         </ul>
                     </div>
 
+
+                    <div class="border-t border-slate-200 pt-5">
+                        <h2 class="text-xs font-semibold uppercase tracking-wide text-slate-600">When the archive comes back</h2>
+
+                        {% if bundle_preview %}
+                            <div class="mt-3 border border-slate-200">
+                                <div class="bg-slate-50 px-3 py-2">
+                                    <p class="text-xs font-medium text-slate-700">{{ bundle_preview.file_name }}</p>
+                                    <p class="mt-0.5 text-xs text-slate-500">
+                                        Script {{ bundle_preview.script_version|default:"unknown" }},
+                                        run on {{ bundle_preview.collected_on|default:"an unnamed machine" }}.
+                                        Nothing has been written yet.
+                                    </p>
+                                </div>
+                                <div class="space-y-3 px-3 py-3 text-sm text-slate-700">
+                                    <dl class="space-y-1.5">
+                                        {% for station in bundle_preview.stations %}
+                                            <div class="flex gap-2">
+                                                <dt class="w-64 shrink-0 font-mono text-xs text-slate-500">{{ station.hostname }}</dt>
+                                                <dd>{{ station.serials }} serial{{ station.serials|pluralize }} in scope</dd>
+                                            </div>
+                                        {% endfor %}
+                                        <div class="flex gap-2">
+                                            <dt class="w-64 shrink-0 font-mono text-xs text-slate-500">Collected files</dt>
+                                            <dd>{{ bundle_preview.ok_count }}</dd>
+                                        </div>
+                                        <div class="flex gap-2">
+                                            <dt class="w-64 shrink-0 font-mono text-xs text-slate-500">Collected between</dt>
+                                            <dd>
+                                                {% if bundle_preview.oldest %}
+                                                    {{ bundle_preview.oldest }} and {{ bundle_preview.newest }}
+                                                {% else %}
+                                                    &mdash;
+                                                {% endif %}
+                                            </dd>
+                                        </div>
+                                    </dl>
+
+                                    <p class="text-xs text-amber-700">
+                                        Snapshots are dated when the DEVICE answered, not today. If this
+                                        estate was also collected live more recently, the live rows stay
+                                        the newer ones.
+                                    </p>
+
+                                    {% if bundle_preview.skipped %}
+                                        <div>
+                                            <p class="text-xs font-medium text-slate-700">
+                                                {{ bundle_preview.skipped|length }} file{{ bundle_preview.skipped|length|pluralize }} the script
+                                                did not collect, which will be left out:
+                                            </p>
+                                            <ul class="mt-1 space-y-0.5">
+                                                {% for item in bundle_preview.skipped|slice:":12" %}
+                                                    <li class="font-mono text-xs text-slate-500">
+                                                        {{ item.path }} &mdash; {{ item.message|default:item.status }}
+                                                    </li>
+                                                {% endfor %}
+                                            </ul>
+                                        </div>
+                                    {% endif %}
+
+                                    {% if bundle_preview.unrecognized %}
+                                        <p class="text-xs text-slate-500">
+                                            {{ bundle_preview.unrecognized|length }} file{{ bundle_preview.unrecognized|length|pluralize }} this
+                                            version does not know how to read, which will be left out.
+                                        </p>
+                                    {% endif %}
+
+                                    <details class="text-xs">
+                                        <summary class="cursor-pointer text-slate-600">
+                                            {{ bundle_preview.cannot_carry|length }} things a bundle cannot answer
+                                        </summary>
+                                        <p class="mt-1 text-slate-500">
+                                            A live collection reads these; the script does not collect them, so
+                                            every control that depends on one will report that it was not
+                                            collected rather than that nothing is configured.
+                                        </p>
+                                        <ul class="mt-1 columns-2 gap-4">
+                                            {% for name in bundle_preview.cannot_carry %}
+                                                <li class="font-mono text-slate-500">{{ name }}</li>
+                                            {% endfor %}
+                                        </ul>
+                                    </details>
+
+                                    <form method="post">
+                                        {% csrf_token %}
+                                        <input type="hidden" name="action" value="ingest">
+                                        <button type="submit" class="inline-flex h-8 items-center justify-center gap-1.5 border border-blue-300 bg-blue-50 px-3 text-sm font-medium whitespace-nowrap text-blue-700 hover:bg-blue-100 focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-blue-500/20">
+                                            {% lucide "refresh-cw" class="h-4 w-4" %}
+                                            Ingest
+                                        </button>
+                                    </form>
+                                </div>
+                            </div>
+                        {% else %}
+                            <p class="mt-2 text-sm text-slate-700">
+                                The archive is read here and replayed into snapshots, exactly as a live
+                                collection would have written them. Nothing is written until you have seen
+                                what it holds.
+                            </p>
+                            <form method="post" enctype="multipart/form-data" class="mt-3 space-y-3">
+                                {% csrf_token %}
+                                <input type="hidden" name="action" value="preview">
+                                <input
+                                    type="file"
+                                    name="bundle"
+                                    accept=".zip"
+                                    required
+                                    class="block w-full text-sm text-slate-700 file:mr-3 file:h-8 file:border file:border-slate-300 file:bg-white file:px-3 file:text-sm file:font-medium file:text-slate-700 hover:file:bg-slate-50"
+                                >
+                                <button type="submit" class="inline-flex h-8 items-center justify-center gap-1.5 border border-slate-300 bg-white px-3 text-sm font-medium whitespace-nowrap text-slate-700 hover:bg-slate-50 focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-blue-500/20">
+                                    {% lucide "eye" class="h-4 w-4" %}
+                                    Read the manifest
+                                </button>
+                            </form>
+                            <p class="mt-2 text-xs text-slate-500">
+                                Scope is not set by an ingest. The estate is discovered, then you choose
+                                which enforcement points are in scope on the station and renormalize.
+                            </p>
+                        {% endif %}
+                    </div>
+
                 </div>
             </div>
         </div>
