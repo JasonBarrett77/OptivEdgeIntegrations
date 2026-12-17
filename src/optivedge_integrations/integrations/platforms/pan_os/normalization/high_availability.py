@@ -41,6 +41,7 @@ from optivedge_integrations.integrations.platforms.pan_os.normalization.common i
     classify_prov_type,
     ensure_list,
     member_names,
+    op_result_candidates,
     parse_text_field,
     parse_yes_no_field,
     provenance_raw_key,
@@ -154,9 +155,16 @@ def latest_high_availability_snapshot(appliance: Appliance) -> Snapshot | None:
 def _runtime(snapshot: Snapshot | None) -> dict[str, Any]:
     """The runtime reply's useful middle, or {} when nobody collected it.
 
-    The payload is `{"response": {"result": {...}}}` as persisted, and the result is what
-    `show high-availability all` returns: `enabled`, and a `group` carrying `local-info`,
-    `peer-info`, `link-monitoring`, `path-monitoring`, `running-sync` and
+    THE PAYLOAD IS THE RESULT, already unwrapped. `persist_appliance_snapshot` stores
+    `extract_result_payload(collected)` - `response.result` and nothing above it - so a reader
+    that digs for `payload["response"]["result"]` finds nothing on every row persistence has
+    ever written. This function did exactly that until 2026-12-17, and because the shape test
+    below reports an unknown shape as NOT COLLECTED, every appliance in every estate reported
+    its HA runtime state as never read. The wrapped forms are still accepted, for rows written
+    by hand and for the test helper that builds them, but the bare payload is tried first.
+
+    The result is what `show high-availability all` returns: `enabled`, and a `group` carrying
+    `local-info`, `peer-info`, `link-monitoring`, `path-monitoring`, `running-sync` and
     `running-sync-enabled`. An appliance with HA off answers a SHORT reply rather than nothing -
     `{"enabled": "no", "group": {"local-info": {"ha1-encrypt-imported": "no"}}}` - so an empty
     `group` is a real reading and not a failed one.
@@ -164,13 +172,16 @@ def _runtime(snapshot: Snapshot | None) -> dict[str, Any]:
     if snapshot is None:
         return {}
     payload = snapshot.payload if isinstance(snapshot.payload, dict) else {}
-    result = ((payload.get("response") or {}).get("result")
-              if isinstance(payload.get("response"), dict) else None)
-    if not isinstance(result, dict):
-        # A reply shape nobody has seen. Treated as NOT COLLECTED rather than as a healthy
-        # reading, which is the direction every unknown on this model takes.
-        return {}
-    return result
+    for candidate in op_result_candidates(payload):
+        # `enabled` and `group` are the reply's two top-level keys, measured on all four lab
+        # appliances. Requiring one of them is what keeps a WRAPPER from being mistaken for the
+        # reply: `{"response": {...}}` is a dict too, and returning it would report an estate
+        # with HA off as one whose peer state could not be read.
+        if isinstance(candidate, dict) and ("enabled" in candidate or "group" in candidate):
+            return candidate
+    # A reply shape nobody has seen. Treated as NOT COLLECTED rather than as a healthy
+    # reading, which is the direction every unknown on this model takes.
+    return {}
 
 
 #: The link-group collection's own absence declaration. A separate function rather than a

@@ -493,6 +493,37 @@ def member_names(node: Any) -> list[str]:
 # General structural helpers
 # ---------------------------------------------------------------------------
 
+
+def op_result_candidates(payload: Any) -> tuple[Any, ...]:
+    """A snapshot payload and the two wrapped shapes it could have arrived in, BARE ONE FIRST.
+
+    PERSISTENCE STORES THE RESULT, NOT THE ENVELOPE. `extract_result_payload` returns
+    `response.result` and `persist_appliance_snapshot` stores exactly that, so on every row this
+    codebase has ever written the payload IS the answer - a dict for most op commands, and a bare
+    string for the ones PAN-OS pre-formats, such as `show panorama-status`.
+
+    A reader that digs for `payload["response"]["result"]` therefore finds nothing on every real
+    row, and because such readers report an unrecognised shape as NOT COLLECTED, the failure is
+    silent and estate-wide: it reads as "nobody asked the firewall". Two shipped readers did this
+    until 2026-12-17 - `high_availability._runtime` and
+    `panorama_registration.parse_panorama_status` - and their tests passed because the test
+    helper builds `payload={"response": {"@status": "success", "result": result}}`, a shape
+    production never writes.
+
+    The wrapped forms are still offered, last, so a row somebody constructed by hand still reads.
+    The CALLER decides which candidate is the answer - this returns possibilities, not a verdict,
+    because "is this the reply or its wrapper" is a question only the reply's own keys can settle.
+    """
+    if not isinstance(payload, dict):
+        return (payload,)
+    response = payload.get("response")
+    return (
+        payload,
+        payload.get("result"),
+        response.get("result") if isinstance(response, dict) else None,
+    )
+
+
 def ensure_list(value: Any) -> list[Any]:
     if value is None:
         return []

@@ -45,6 +45,7 @@ from optivedge_integrations.integrations.platforms.pan_os.normalization.common i
     Implicit,
     choice_child,
     classify_prov_type,
+    op_result_candidates,
     parse_text_field,
     parse_yes_no_field,
     provenance_raw_key,
@@ -136,12 +137,22 @@ def parse_panorama_status(snapshot: Snapshot | None) -> list[dict[str, str]]:
     """
     if snapshot is None:
         return []
-    payload = snapshot.payload if isinstance(snapshot.payload, dict) else {}
-    result = ((payload.get("response") or {}).get("result")
-              if isinstance(payload.get("response"), dict) else None)
-    if isinstance(result, dict):
+    # THE PAYLOAD IS THE RESULT, and for this command the result is a bare STRING. Measured in
+    # the lab: `'Panorama Server 1 : 20.185.152.225\n    Connected     : yes\n...'`.
+    # `persist_appliance_snapshot` stores `extract_result_payload(collected)`, so digging for
+    # `payload["response"]["result"]` found nothing on every row ever persisted and this
+    # returned [] for all of them - which the caller reads as NOT VERIFIED, so every appliance
+    # in every estate reported its Panorama address unverified. Fixed 2026-12-17. See
+    # `op_result_candidates`, which carries why the test suite did not catch it.
+    candidates = op_result_candidates(snapshot.payload)
+    result = next((c for c in candidates if isinstance(c, str)), None)
+    if result is None:
         # Some op replies wrap their text; take any string the result holds rather than failing.
-        result = next((v for v in result.values() if isinstance(v, str)), None)
+        for candidate in candidates:
+            if isinstance(candidate, dict):
+                result = next((v for v in candidate.values() if isinstance(v, str)), None)
+                if result is not None:
+                    break
     if not isinstance(result, str):
         return []
     slots: list[dict[str, str]] = []

@@ -13954,10 +13954,19 @@ class _HaPanoramaBase(TestCase):
                 {"@name": "localhost.localdomain", "deviceconfig": deviceconfig}]}}})
 
     def _runtime(self, source_type, result):
+        """One operational snapshot, in THE SHAPE PERSISTENCE ACTUALLY WRITES.
+
+        This helper used to wrap the result in `{"response": {"@status": "success", "result":
+        ...}}`, which `persist_appliance_snapshot` never produces - it stores
+        `extract_result_payload(collected)`, the bare result. Both readers under test dug for
+        the wrapper, so every assertion in this file passed while production returned "not
+        collected" for every appliance in every estate. Fixed 2026-12-17; the helper now writes
+        what the database holds, so the existing tests exercise the real shape.
+        """
         Snapshot.objects.create(
             management_station=self.station, appliance=self.appliance,
             source_type=source_type, collected_at=timezone.now(),
-            payload={"response": {"@status": "success", "result": result}})
+            payload=result)
 
     def _provenance(self, model, row):
         return {r.field_name: r for r in FieldProvenance.objects.filter(
@@ -14552,6 +14561,92 @@ from optivedge_integrations.integrations.models import (  # noqa: E402
     AdminRolePosture as _AdminRolePosture)
 from optivedge_integrations.integrations.platforms.pan_os.normalization.admin_role_posture import (  # noqa: E402
     normalize_admin_role_posture as _normalize_role_posture)
+
+
+class OperationalPayloadShapeTests(_HaPanoramaBase):
+    """WHAT SHAPE AN OPERATIONAL SNAPSHOT IS IN, which is the question that made two shipped
+    readers answer "nobody collected this" for every appliance in every estate.
+
+    `persist_appliance_snapshot` stores `extract_result_payload(collected)` - the bare
+    `response.result`. `high_availability._runtime` and
+    `panorama_registration.parse_panorama_status` both dug for `payload["response"]["result"]`
+    instead, found nothing on every row persistence had ever written, and reported an
+    unrecognised shape as NOT COLLECTED. Measured on the lab 2026-12-17: four
+    `show_high_availability_all` rows stored as `{"enabled": "no", "group": {...}}` and four
+    `show_panorama_status` rows stored as a bare string, all eight reading as unread.
+
+    Nothing caught it because the test helper above built the wrapper. These tests pin the real
+    shape directly, so the helper cannot drift back without failing here too.
+    """
+
+    #: Verbatim from lab snapshot 981 - fw-core-tpa-a, collected 2026-11-03.
+    LAB_STORED_HA_PAYLOAD = {"enabled": "no",
+                             "group": {"local-info": {"ha1-encrypt-imported": "no"}}}
+
+    def test_the_ha_reply_is_read_from_the_payload_persistence_actually_writes(self):
+        self._merged({"high-availability": self.LAB_HA_CONFIG})
+        Snapshot.objects.create(
+            management_station=self.station, appliance=self.appliance,
+            source_type="show_high_availability_all", collected_at=timezone.now(),
+            payload=self.LAB_STORED_HA_PAYLOAD)
+        _normalize_ha(self.appliance)
+        row = _HighAvailabilityConfig.objects.get(appliance=self.appliance)
+
+        # The point of the whole domain: a collected reading, not an absent one.
+        self.assertTrue(row.ha_runtime_state_collected)
+
+    def test_a_hand_wrapped_ha_reply_still_reads(self):
+        """Back-compatible on purpose: a row somebody constructed is still readable, so the fix
+        is additive rather than a second shape to migrate."""
+        self._merged({"high-availability": self.LAB_HA_CONFIG})
+        Snapshot.objects.create(
+            management_station=self.station, appliance=self.appliance,
+            source_type="show_high_availability_all", collected_at=timezone.now(),
+            payload={"response": {"@status": "success",
+                                  "result": self.LAB_STORED_HA_PAYLOAD}})
+        _normalize_ha(self.appliance)
+
+        self.assertTrue(_HighAvailabilityConfig.objects.get(
+            appliance=self.appliance).ha_runtime_state_collected)
+
+    def test_a_wrapper_is_not_mistaken_for_the_reply(self):
+        """`{"response": ...}` is a dict too. Returning it would report an estate whose HA is
+        OFF as one whose peer state could not be read - the opposite error from the one fixed."""
+        self._merged({"high-availability": self.LAB_HA_CONFIG})
+        Snapshot.objects.create(
+            management_station=self.station, appliance=self.appliance,
+            source_type="show_high_availability_all", collected_at=timezone.now(),
+            payload={"response": {"@status": "success", "result": {"unexpected": "shape"}}})
+        _normalize_ha(self.appliance)
+
+        self.assertFalse(_HighAvailabilityConfig.objects.get(
+            appliance=self.appliance).ha_runtime_state_collected)
+
+    def test_the_panorama_status_reply_is_read_from_a_bare_string_payload(self):
+        """This command's result is pre-formatted TEXT, so the payload is a string and not a
+        dict at all - the case the old `isinstance(payload, dict)` guard threw away first."""
+        Snapshot.objects.create(
+            management_station=self.station, appliance=self.appliance,
+            source_type="show_panorama_status", collected_at=timezone.now(),
+            payload=self.LAB_PANORAMA_STATUS_TWO_SLOTS)
+        slots = _parse_panorama_status(Snapshot.objects.filter(
+            appliance=self.appliance, source_type="show_panorama_status").first())
+
+        self.assertEqual(slots, [
+            {"address": "20.185.152.225", "connected": "yes", "ha_state": "Unknown"},
+            {"address": "192.0.2.1", "connected": "no", "ha_state": "disconnected"}])
+
+    def test_the_shared_unwrapper_offers_the_bare_payload_first(self):
+        """Order is the whole contract: persistence writes the bare result, so a reader that
+        takes the first recognisable candidate must see it before any wrapper."""
+        from optivedge_integrations.integrations.platforms.pan_os.normalization.common import (
+            op_result_candidates)
+
+        self.assertEqual(op_result_candidates({"enabled": "no"})[0], {"enabled": "no"})
+        self.assertEqual(op_result_candidates("plain text"), ("plain text",))
+        self.assertEqual(
+            op_result_candidates({"response": {"result": {"a": 1}}})[2], {"a": 1})
+
 
 
 class AdminRolePostureNormalizationTests(TestCase):
