@@ -462,6 +462,12 @@ class PANOSInScopeConfigCollection:
         PANOSApplianceObjectNormalizationFailure] = field(default_factory=list)
     policy_object_normalizations: list[PANOSPolicyObjectNormalized] = field(default_factory=list)
     policy_object_failures: list[PANOSPolicyObjectNormalizationFailure] = field(default_factory=list)
+    #: Carried through from the renormalization this collection ends with, so the run log can
+    #: answer "when were the EDL/FQDN counts last derived" for a collection too.
+    dynamic_content_normalizations: list[
+        PANOSDynamicAddressContentNormalizedPoint] = field(default_factory=list)
+    dynamic_content_failures: list[
+        PANOSDynamicAddressContentNormalizationFailure] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -502,6 +508,14 @@ class PANOSInScopeRenormalizationResult:
         PANOSApplianceObjectNormalizationFailure] = field(default_factory=list)
     policy_object_normalizations: list[PANOSPolicyObjectNormalized] = field(default_factory=list)
     policy_object_failures: list[PANOSPolicyObjectNormalizationFailure] = field(default_factory=list)
+    #: The EDL/FQDN resolved content re-derived from the stored device replies. The same pair
+    #: `refresh_in_scope_dynamic_content` reports, because it is the same pass: that action
+    #: COLLECTS the replies and then normalizes them, this one normalizes the replies already
+    #: collected. Defaulted rather than required so no existing caller of this dataclass breaks.
+    dynamic_content_normalizations: list[
+        PANOSDynamicAddressContentNormalizedPoint] = field(default_factory=list)
+    dynamic_content_failures: list[
+        PANOSDynamicAddressContentNormalizationFailure] = field(default_factory=list)
     #: The station-anchored verdict over its own content deployment schedules. PAN-UPD-006. Its
     #: own pair because it is the only normalization here that is not per appliance and not per
     #: enforcement point: it runs once for the station, and a failure leaves the estate-level row
@@ -1350,6 +1364,8 @@ def renormalize_in_scope_configuration(
     appliance_object_failures: list[PANOSApplianceObjectNormalizationFailure] = []
     policy_object_normalizations: list[PANOSPolicyObjectNormalized] = []
     policy_object_failures: list[PANOSPolicyObjectNormalizationFailure] = []
+    dynamic_content_normalizations: list[PANOSDynamicAddressContentNormalizedPoint] = []
+    dynamic_content_failures: list[PANOSDynamicAddressContentNormalizationFailure] = []
 
     # THE ONE STATION-ANCHORED NORMALIZATION, run once rather than per appliance and OUTSIDE the
     # appliance loop for that reason. Its own try/except on the same grounds as its neighbours:
@@ -1502,6 +1518,42 @@ def renormalize_in_scope_configuration(
                     error_text=rule_failure.error_text,
                 )
             )
+
+    # The EDL/FQDN resolved content, re-derived from the device replies ALREADY STORED. It reads
+    # Snapshot rows and contacts nothing, which is why it belongs in a renormalize at all; the
+    # separate `refresh_in_scope_dynamic_content` action exists because COLLECTING those replies
+    # is expensive (one API call per EDL name), not because deriving from them is.
+    #
+    # WITHOUT THIS, A RENORMALIZE SILENTLY EMPTIES EVERY RESOLVED COUNT. The address pass above
+    # deletes and recreates every address object, and it writes none of the resolution columns -
+    # so num_hosts, resolved_member_count, content_was_fetched and resolution_was_read all come
+    # back at their model defaults, and the resolved_entries rows go with their deleted parents.
+    # MEASURED on the lab 2026-12-14: 4 FQDN and 35 EDL objects all reading "unknown" while the
+    # replies that answer them sat in the database, one of them holding all 4000 members of
+    # panw-known-ip-list. That reads to an assessor as "nobody asked the firewall", which is the
+    # gap PAN-COV-001 reports - so the renormalize was manufacturing a coverage finding.
+    #
+    # AFTER THE SECURITY RULES ABOVE, and it must stay after: candidate selection reads the
+    # address-ref rows that pass writes, including the nested-group members
+    # resolve_static_group_members flattens onto them. Run earlier it would either read the
+    # PREVIOUS run's refs or, on a first run, find none and refresh nothing.
+    for enforcement_point in enforcement_points:
+        try:
+            normalized_content = normalize_enforcement_point_dynamic_address_content(enforcement_point)
+        except Exception as exc:
+            dynamic_content_failures.append(
+                PANOSDynamicAddressContentNormalizationFailure(
+                    enforcement_point=enforcement_point, error_text=str(exc),
+                )
+            )
+            continue
+        dynamic_content_normalizations.append(
+            PANOSDynamicAddressContentNormalizedPoint(
+                enforcement_point=enforcement_point,
+                updated_address_objects=normalized_content.updated_address_objects,
+                total_resolved_entries=normalized_content.total_resolved_entries,
+            )
+        )
 
     # The decryption rulebase and its verdict. Reuses the policy-object failure pair rather than
     # adding a third: the shape is identical and two lists that can disagree are worse than one.
@@ -1732,6 +1784,8 @@ def renormalize_in_scope_configuration(
         appliance_object_failures=appliance_object_failures,
         policy_object_normalizations=policy_object_normalizations,
         policy_object_failures=policy_object_failures,
+        dynamic_content_normalizations=dynamic_content_normalizations,
+        dynamic_content_failures=dynamic_content_failures,
         content_deployment_schedule_counts=content_deployment_schedule_counts,
         content_deployment_schedule_failure=content_deployment_schedule_failure,
     )
@@ -2061,6 +2115,8 @@ def collect_in_scope_configuration_snapshots(
         appliance_object_failures=renormalized.appliance_object_failures,
         policy_object_normalizations=renormalized.policy_object_normalizations,
         policy_object_failures=renormalized.policy_object_failures,
+        dynamic_content_normalizations=renormalized.dynamic_content_normalizations,
+        dynamic_content_failures=renormalized.dynamic_content_failures,
         content_deployment_schedule_collection=content_deployment_schedule_collection,
         content_deployment_schedule_failure=(
             content_deployment_schedule_failure

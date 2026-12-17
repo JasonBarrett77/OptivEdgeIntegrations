@@ -941,6 +941,27 @@ def _refresh_station_in_scope_tracked(
             ),
             enforcement_point=f.enforcement_point,
         ))
+    # The EDL/FQDN counts the renormalization at the end of this collection re-derived. Same
+    # two reasons as the dynamic-content action and the renormalize view, for the same reason.
+    for f in batch.dynamic_content_failures:
+        events.append(IntegrationEvent(
+            management_station=management_station, run=run,
+            level=IntegrationEvent.LEVEL_ERROR, stage=IntegrationEvent.STAGE_NORMALIZE,
+            reason="DynamicAddressContentNormalizationFailed", message=f.error_text,
+            enforcement_point=f.enforcement_point,
+        ))
+    for item in batch.dynamic_content_normalizations:
+        events.append(IntegrationEvent(
+            management_station=management_station, run=run,
+            level=IntegrationEvent.LEVEL_INFO, stage=IntegrationEvent.STAGE_NORMALIZE,
+            reason="DynamicAddressContentNormalized",
+            message=(
+                f"Normalized {len(item.updated_address_objects)} address object(s), "
+                f"{item.total_resolved_entries} resolved entr"
+                f"{'y' if item.total_resolved_entries == 1 else 'ies'}."
+            ),
+            enforcement_point=item.enforcement_point,
+        ))
     # Here rather than in `orchestration.refresh_panorama_in_scope_data`, which no view calls:
     # both refresh paths - one station and the bulk sweep - come through this helper, and
     # bindings must be rebuilt AFTER the refresh, from the provenance rows it just rewrote.
@@ -1265,6 +1286,29 @@ def _renormalize_station_with_tracking(
                 f"position={f.rule_position}: {f.error_text}"
             ),
             enforcement_point=f.enforcement_point,
+        ))
+    # THE SAME TWO REASONS the dynamic-content action records, deliberately, because it is the
+    # same pass over the same stored replies - an operator reading the log should not have to
+    # learn a second name for it, and "when were these counts last derived" must be answerable
+    # from one reason whichever action did the deriving.
+    for f in renormalized.dynamic_content_failures:
+        events.append(IntegrationEvent(
+            management_station=management_station, run=run,
+            level=IntegrationEvent.LEVEL_ERROR, stage=IntegrationEvent.STAGE_NORMALIZE,
+            reason="DynamicAddressContentNormalizationFailed", message=f.error_text,
+            enforcement_point=f.enforcement_point,
+        ))
+    for item in renormalized.dynamic_content_normalizations:
+        events.append(IntegrationEvent(
+            management_station=management_station, run=run,
+            level=IntegrationEvent.LEVEL_INFO, stage=IntegrationEvent.STAGE_NORMALIZE,
+            reason="DynamicAddressContentNormalized",
+            message=(
+                f"Normalized {len(item.updated_address_objects)} address object(s), "
+                f"{item.total_resolved_entries} resolved entr"
+                f"{'y' if item.total_resolved_entries == 1 else 'ies'}."
+            ),
+            enforcement_point=item.enforcement_point,
         ))
     failure_count = sum(1 for e in events if e.level == IntegrationEvent.LEVEL_ERROR)
     events.append(IntegrationEvent(

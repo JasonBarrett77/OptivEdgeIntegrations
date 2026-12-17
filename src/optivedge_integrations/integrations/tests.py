@@ -23640,3 +23640,188 @@ class HipPostureLocallyManagedTests(TestCase):
             namespace_value="dg-other", precedence_rank=1,
             config_source=SecurityRule.SOURCE_PUSHED_PRE)
         self.assertEqual(resolved_hip_posture(self.point)["hip_profile_count"], 0)
+
+
+class RenormalizeRederivesResolvedContentTests(TestCase):
+    """A renormalize re-derives the EDL/FQDN resolved content from the device replies already
+    stored, instead of leaving every count reading "unknown".
+
+    THE DEFECT THIS PINS, measured on the lab 2026-12-14. `normalize_enforcement_point_addresses`
+    deletes and recreates every address object and writes none of the resolution columns, so a
+    renormalize left all 4 FQDN and all 35 EDL objects with `num_hosts` NULL,
+    `content_was_fetched` False and no `resolved_entries` - while the replies that answer them
+    sat in the database, one holding all 4000 members of `panw-known-ip-list`. To an assessor
+    that reads as "nobody asked the firewall", which is the gap PAN-COV-001 reports, so the
+    renormalize was manufacturing a coverage finding over collected content.
+
+    The pass itself was never broken and is covered above; the bug was that only
+    `refresh_in_scope_dynamic_content` ever called it, and that action is separate because
+    COLLECTING the replies is expensive, not because deriving from them is. The pass contacts
+    nothing - it reads Snapshot rows - so it belongs in a renormalize.
+    """
+
+    FQDN_OBJECT = "web-fqdn"
+    EDL_OBJECT = "web-edl"
+
+    def _station(self, *, with_fqdn_reply=True, with_edl_reply=True):
+        station, appliance, point = _create_panorama_enforcement_point(
+            serial_number="SERIAL-REDERIVE-001", appliance_hostname="fw-rederive-01")
+        EnforcementPoint.objects.filter(pk=point.pk).update(in_scope=True)
+        point.refresh_from_db()
+
+        # The firewall's own configuration: one FQDN object, one IP EDL, and a rule that names
+        # both. The rule matters - candidate selection refreshes only objects a rule in this
+        # enforcement point names, so an object no rule names is correctly left alone.
+        Snapshot.objects.create(
+            management_station=station, appliance=appliance,
+            source_type="show_merged_config", collected_at=timezone.now(),
+            payload={"config": {"devices": {"entry": {"vsys": {"entry": {
+                "@name": "vsys1",
+                "address": {"entry": [
+                    {"@name": self.FQDN_OBJECT, "fqdn": "example.com"},
+                ]},
+                "external-list": {"entry": [
+                    {"@name": self.EDL_OBJECT,
+                     "type": {"ip": {"url": "http://192.0.2.60/ip.txt"}}},
+                ]},
+                "rulebase": {"security": {"rules": {"entry": [{
+                    "@name": "r1", "from": {"member": ["any"]}, "to": {"member": ["any"]},
+                    "source": {"member": [self.EDL_OBJECT]},
+                    "destination": {"member": [self.FQDN_OBJECT]},
+                    "application": {"member": ["any"]}, "service": {"member": ["any"]},
+                    "action": "allow",
+                }]}}},
+            }}}}}},
+        )
+        _create_empty_pushed_policy_snapshot(station=station, enforcement_point=point)
+
+        if with_fqdn_reply:
+            Snapshot.objects.create(
+                management_station=station, appliance=appliance,
+                source_type="show_dns_proxy_fqdn_all", collected_at=timezone.now(),
+                payload=REAL_FQDN_CACHE_TABLE,
+            )
+        if with_edl_reply:
+            Snapshot.objects.create(
+                management_station=station, appliance=appliance,
+                source_type="show_external_list", scope_name=f"vsys1:{self.EDL_OBJECT}",
+                collected_at=timezone.now(),
+                payload=_external_list_payload(
+                    name=self.EDL_OBJECT, members=["1.2.3.4", "1.2.3.5"]),
+            )
+        return station, appliance, point
+
+    @staticmethod
+    def _renormalize(station):
+        from optivedge_integrations.integrations.platforms.pan_os.flows import (
+            renormalize_in_scope_configuration)
+        return renormalize_in_scope_configuration(station)
+
+    def test_a_renormalize_derives_the_fqdn_count_from_the_stored_reply(self):
+        """Two addresses, from the two A records in the measured cache table. The two AAAA
+        answers in the same block count nothing, because IPv6 is out of scope for the address
+        arithmetic - the count is what the FIREWALL holds for the name, not what DNS would say.
+
+        This is also the ordering proof: nothing exists before this call, so the pass can only
+        find its candidate if it runs AFTER the security rules in the same renormalization.
+        """
+        station, _appliance, _point = self._station()
+
+        self._renormalize(station)
+
+        fqdn = AddressObject.objects.get(name=self.FQDN_OBJECT)
+        self.assertEqual(fqdn.num_hosts, 2)
+        self.assertTrue(fqdn.resolution_was_read)
+        self.assertEqual(fqdn.resolved_entries.count(), 2)
+        self.assertEqual(
+            sorted(entry.ipv4_start_int for entry in fqdn.resolved_entries.all()),
+            sorted(int(ipaddress.IPv4Address(host))
+                   for host in ("104.20.23.154", "172.66.147.243")),
+        )
+
+    def test_a_second_renormalize_does_not_empty_what_the_first_derived(self):
+        """THE DEFECT ITSELF. The lab's counts were derived by a dynamic-content refresh on
+        2026-11-03 and emptied by one of the 32 renormalizations that followed - the first
+        renormalize was enough to lose them, and nothing put them back.
+        """
+        station, _appliance, _point = self._station()
+        self._renormalize(station)
+        self.assertEqual(AddressObject.objects.get(name=self.FQDN_OBJECT).num_hosts, 2)
+
+        self._renormalize(station)
+
+        fqdn = AddressObject.objects.get(name=self.FQDN_OBJECT)
+        self.assertEqual(fqdn.num_hosts, 2, "a renormalize must not empty a derived count")
+        self.assertEqual(fqdn.resolved_entries.count(), 2)
+
+    def test_a_renormalize_derives_the_edl_content_from_the_stored_reply(self):
+        """The EDL side of the same gap: 35 of the lab's objects reported their content never
+        fetched while their replies were on disk. Adjacent hosts merge into one interval, so
+        the entry count and the address count are different numbers and both are checked.
+        """
+        station, _appliance, _point = self._station()
+
+        self._renormalize(station)
+
+        edl = AddressObject.objects.get(name=self.EDL_OBJECT)
+        self.assertTrue(edl.content_was_fetched)
+        self.assertEqual(edl.resolved_member_count, 2)
+        self.assertEqual(edl.resolved_content_source_total, 2)
+        self.assertFalse(edl.resolved_content_truncated)
+        self.assertEqual(edl.num_hosts, 2)
+        self.assertEqual(edl.resolved_entries.count(), 1, "1.2.3.4 and 1.2.3.5 merge")
+
+    def test_without_a_stored_reply_the_count_stays_unknown_rather_than_zero(self):
+        """A point whose replies were never collected degrades to exactly what it reports
+        today. Zero would be the narrowest possible claim about an unresolved name, and
+        PAN-COV-001 exists to report the difference.
+        """
+        station, _appliance, _point = self._station(
+            with_fqdn_reply=False, with_edl_reply=False)
+
+        self._renormalize(station)
+
+        fqdn = AddressObject.objects.get(name=self.FQDN_OBJECT)
+        self.assertIsNone(fqdn.num_hosts)
+        self.assertFalse(fqdn.resolution_was_read)
+        edl = AddressObject.objects.get(name=self.EDL_OBJECT)
+        self.assertIsNone(edl.num_hosts)
+        self.assertIsNone(edl.resolved_member_count)
+        self.assertFalse(edl.content_was_fetched)
+
+    def test_the_renormalization_result_reports_what_it_derived(self):
+        """So a caller - and the run log built from it - can say when the counts were last
+        derived, rather than the pass running invisibly.
+        """
+        station, _appliance, point = self._station()
+
+        result = self._renormalize(station)
+
+        self.assertEqual(result.dynamic_content_failures, [])
+        reported = {item.enforcement_point.pk: item
+                    for item in result.dynamic_content_normalizations}
+        self.assertIn(point.pk, reported)
+        self.assertEqual(
+            {obj.name for obj in reported[point.pk].updated_address_objects},
+            {self.FQDN_OBJECT, self.EDL_OBJECT},
+        )
+        self.assertEqual(reported[point.pk].total_resolved_entries, 3)
+
+    def test_the_renormalize_run_log_names_the_pass(self):
+        """`DynamicAddressContentNormalized`, the SAME reason the dynamic-content action
+        records, so "when were these counts last derived" is answerable from one reason
+        whichever action did the deriving.
+        """
+        from optivedge_integrations.integrations.views import _renormalize_station_with_tracking
+
+        station, _appliance, point = self._station()
+
+        tracked = _renormalize_station_with_tracking(station)
+
+        self.assertEqual(
+            IntegrationEvent.objects.filter(
+                run=tracked.run, reason="DynamicAddressContentNormalized",
+                enforcement_point=point,
+            ).count(),
+            1,
+        )
