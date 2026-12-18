@@ -61,6 +61,11 @@ $script:BundleSchemaVersion = 1
 # rather than for emptiness, so an ungenerated copy simply says nothing about a client.
 $script:ClientName = '__OPTIVEDGE_CLIENT_NAME__'
 $script:GeneratedOn = '__OPTIVEDGE_GENERATED_ON__'
+# The deployment's public key, as key id, modulus and exponent - base64, pipe separated.
+# RAW NUMBERS, NOT A PEM: .NET Framework has no ImportSubjectPublicKeyInfo, and
+# RSAParameters takes the bytes directly. Left as a token here means no encryption, which
+# is what the committed script does so that it stays runnable and testable offline.
+$script:PublicKey = '__OPTIVEDGE_PUBLIC_KEY__'
 
 function Test-Substituted {
     param([string] $Value)
@@ -829,6 +834,122 @@ function New-BundleArchive {
     return $archivePath
 }
 
+function ConvertFrom-PublicKeyLiteral {
+    param([string] $Literal)
+
+    $parts = $Literal.Split('|')
+    if ($parts.Count -ne 3) {
+        throw 'The public key built into this script is malformed. Ask for a fresh copy.'
+    }
+    return [PSCustomObject]@{ KeyId = $parts[0]; Modulus = $parts[1]; Exponent = $parts[2] }
+}
+
+function Protect-BundleArchive {
+    param([string] $ArchivePath, [string] $KeyLiteral)
+
+    # AES-256-CBC for the payload, HMAC-SHA256 over it, RSA-OAEP-SHA256 to wrap both keys.
+    # Windows PowerShell 5.1 has no AesGcm, so authenticated encryption is assembled from the
+    # two primitives rather than taken off the shelf: ENCRYPT, THEN MAC OVER THE CIPHERTEXT.
+    $key = ConvertFrom-PublicKeyLiteral -Literal $KeyLiteral
+
+    $params = New-Object System.Security.Cryptography.RSAParameters
+    $params.Modulus = [Convert]::FromBase64String($key.Modulus)
+    $params.Exponent = [Convert]::FromBase64String($key.Exponent)
+    $rsa = New-Object System.Security.Cryptography.RSACng
+    $rsa.ImportParameters($params)
+
+    # ONE 64-BYTE SECRET, SPLIT: the first half encrypts, the second authenticates. Separate
+    # keys for the two jobs out of a single RSA operation.
+    $secret = New-Object byte[] 64
+    $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+    $rng.GetBytes($secret)
+    $wrapped = $rsa.Encrypt(
+        $secret, [System.Security.Cryptography.RSAEncryptionPadding]::OaepSHA256)
+
+    $aesKey = New-Object byte[] 32
+    $macKey = New-Object byte[] 32
+    [Array]::Copy($secret, 0, $aesKey, 0, 32)
+    [Array]::Copy($secret, 32, $macKey, 0, 32)
+    [Array]::Clear($secret, 0, $secret.Length)
+
+    $aes = New-Object System.Security.Cryptography.AesCryptoServiceProvider
+    $aes.KeySize = 256
+    $aes.Mode = [System.Security.Cryptography.CipherMode]::CBC
+    $aes.Padding = [System.Security.Cryptography.PaddingMode]::PKCS7
+    $aes.Key = $aesKey
+    $aes.GenerateIV()
+
+    $header = [ordered]@{
+        format = 'optivedge-collection-bundle'
+        version = 1
+        cipher = 'AES-256-CBC'
+        mac = 'HMAC-SHA256'
+        key_wrap = 'RSA-OAEP-SHA256'
+        key_id = $key.KeyId
+        script_version = $script:ScriptVersion
+        wrapped_key = [Convert]::ToBase64String($wrapped)
+    }
+    # The client name is deliberately NOT in here. The header is the one part of an encrypted
+    # bundle anybody can read, and whose configuration it is is exactly what should not be
+    # legible to someone who intercepts the file.
+    $headerBytes = [System.Text.Encoding]::UTF8.GetBytes(
+        "OPTIVEDGE-BUNDLE-1`n" + ($header | ConvertTo-Json -Compress) + "`n")
+
+    $hmac = New-Object System.Security.Cryptography.HMACSHA256
+    $hmac.Key = $macKey
+
+    $outPath = [System.IO.Path]::ChangeExtension($ArchivePath, '.oeb')
+    if (Test-Path -LiteralPath $outPath) { Remove-Item -LiteralPath $outPath -Force }
+
+    $fs = $null
+    $macStream = $null
+    $encStream = $null
+    $in = $null
+    try {
+        $fs = [System.IO.File]::Create($outPath)
+        # CHAINED: plaintext -> AES -> HMAC -> file. Writing through the HMAC stream hashes
+        # whatever passes, so the header and IV go through it unencrypted and are covered by
+        # the tag, and the payload goes through the AES stream above it and is covered too.
+        $macStream = New-Object System.Security.Cryptography.CryptoStream(
+            $fs, $hmac, [System.Security.Cryptography.CryptoStreamMode]::Write)
+        $encStream = New-Object System.Security.Cryptography.CryptoStream(
+            $macStream, $aes.CreateEncryptor(),
+            [System.Security.Cryptography.CryptoStreamMode]::Write)
+
+        $macStream.Write($headerBytes, 0, $headerBytes.Length)
+        $macStream.Write($aes.IV, 0, $aes.IV.Length)
+
+        $in = [System.IO.File]::OpenRead($ArchivePath)
+        $buffer = New-Object byte[] 1048576
+        while ($true) {
+            $read = $in.Read($buffer, 0, $buffer.Length)
+            if ($read -le 0) { break }
+            $encStream.Write($buffer, 0, $read)
+        }
+        $in.Dispose()
+        $in = $null
+
+        # FlushFinalBlock CASCADES - flushing the AES stream flushes the HMAC stream beneath it,
+        # which is what populates $hmac.Hash. Calling it on both throws.
+        $encStream.FlushFinalBlock()
+        $tag = $hmac.Hash
+        $fs.Write($tag, 0, $tag.Length)
+        $fs.Flush()
+    }
+    finally {
+        if ($in -ne $null) { $in.Dispose() }
+        # Disposing the outermost stream cascades down to the file.
+        if ($encStream -ne $null) { $encStream.Dispose() }
+        elseif ($macStream -ne $null) { $macStream.Dispose() }
+        elseif ($fs -ne $null) { $fs.Dispose() }
+        [Array]::Clear($aesKey, 0, $aesKey.Length)
+        [Array]::Clear($macKey, 0, $macKey.Length)
+        $aes.Clear()
+    }
+
+    return $outPath
+}
+
 # ------------------------------------------------------------------------------------------
 # Modes
 # ------------------------------------------------------------------------------------------
@@ -924,10 +1045,27 @@ function Invoke-CollectMode {
     if (-not $SkipArchive) {
         Write-Step 'Building the archive.'
         $archive = New-BundleArchive -Root $Root
-        $size = (Get-Item -LiteralPath $archive).Length
-        Write-Good ('{0}  ({1})' -f $archive, (Format-Size $size))
+        $sendThis = $archive
+        $extension = '.zip'
+
+        if (Test-Substituted -Value $script:PublicKey) {
+            Write-Step 'Encrypting it.'
+            $encrypted = Protect-BundleArchive -ArchivePath $archive -KeyLiteral $script:PublicKey
+            # THE PLAINTEXT ARCHIVE IS REMOVED. Leaving both means the customer can send the
+            # wrong one, and a second unencrypted copy of the whole configuration sits on their
+            # disk. The plain FOLDER stays - that is what they inspect.
+            Remove-Item -LiteralPath $archive -Force
+            $sendThis = $encrypted
+            $extension = '.oeb'
+        }
+
+        $size = (Get-Item -LiteralPath $sendThis).Length
+        Write-Good ('{0}  ({1})' -f $sendThis, (Format-Size $size))
         Write-Plain ''
-        Write-Plain '        Send that .zip back to your Optiv contact.'
+        Write-Plain ('        Send that {0} back to your Optiv contact.' -f $extension)
+        if ($extension -eq '.oeb') {
+            Write-Plain '        It is encrypted - only your Optiv contact can open it.'
+        }
         Write-Plain ('        The plain files stay in {0} so you can see exactly what it contains.' -f $Root)
     }
     else {

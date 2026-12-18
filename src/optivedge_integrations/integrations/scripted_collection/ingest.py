@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import os
 import zipfile
 from dataclasses import dataclass, field
 from datetime import datetime, timezone as dt_timezone
@@ -68,6 +69,12 @@ from optivedge_integrations.integrations.platforms.pan_os.collectors.types impor
     PANOSOperationRequest,
 )
 from optivedge_integrations.integrations.platforms.pan_os.session import _DEFAULT_FORCE_LIST
+from optivedge_integrations.integrations.scripted_collection.envelope import (
+    EnvelopeError,
+    decrypt_to_path,
+    looks_encrypted,
+    peek_header,
+)
 
 
 class BundleError(Exception):
@@ -240,9 +247,19 @@ class CollectionBundle:
     #: Items whose file name this version does not recognise. A newer script collecting something
     #: new must not make an older reader throw away the rest of the bundle.
     unrecognized: tuple[BundleItem, ...] = field(default_factory=tuple)
+    #: Set when the upload was ENCRYPTED: the plaintext this reader decrypted it to, which is a
+    #: customer's whole configuration in the clear and is deleted when the bundle closes.
+    decrypted_path: str = ""
+    #: The key the envelope named, for the page to show. Empty when the upload was plaintext.
+    encrypted_to_key_id: str = ""
 
     def close(self) -> None:
         self.archive.close()
+        if self.decrypted_path:
+            try:
+                os.unlink(self.decrypted_path)
+            except OSError:  # pragma: no cover - already gone is the outcome wanted
+                pass
 
     def __enter__(self) -> CollectionBundle:
         return self
@@ -427,11 +444,56 @@ def _manifest_root(
     return root, manifest
 
 
-def open_bundle(source: Any) -> CollectionBundle:
-    """Validate an archive and return it open for reading. Raises `BundleError` with page text."""
+def default_private_key_for(key_id: str) -> bytes:
+    """The stored private half of the collection key an envelope names.
+
+    Imported inside the function: this module is the file reader and is exercised with no
+    database behind it, so the model is reached only on the path that actually needs it.
+    """
+    from optivedge_integrations.integrations.models import CollectionKey
+
+    key = CollectionKey.objects.filter(key_id=key_id).first()
+    if key is None:
+        raise BundleError(
+            f"this bundle is encrypted to collection key {key_id}, which this deployment does "
+            f"not hold. It was produced by a script generated somewhere else, or the key was "
+            f"deleted - and without it the archive cannot be opened by anyone.")
+    return key.private_key_pem.encode("ascii")
+
+
+def open_bundle(source: Any, *, private_key_for=None) -> CollectionBundle:
+    """Validate an archive and return it open for reading. Raises `BundleError` with page text.
+
+    AN ENCRYPTED UPLOAD IS DECRYPTED TO A SIBLING FILE FIRST. `zipfile` seeks, so the archive
+    has to exist as a whole before it can be read; the plaintext is written beside the upload
+    and deleted when the returned bundle closes. `private_key_for` is injectable so the reader
+    can be tested without a database.
+    """
+    decrypted_path = ""
+    key_id = ""
+    if isinstance(source, (str, os.PathLike)) and looks_encrypted(os.fspath(source)):
+        resolver = private_key_for or default_private_key_for
+        try:
+            key_id = peek_header(os.fspath(source)).key_id
+            pem = resolver(key_id)
+            decrypted_path = os.fspath(source) + ".plain"
+            decrypt_to_path(os.fspath(source), decrypted_path, pem)
+        except EnvelopeError as exc:
+            raise BundleError(str(exc)) from exc
+        source = decrypted_path
+
     try:
         archive = zipfile.ZipFile(source)
     except zipfile.BadZipFile as exc:
+        if decrypted_path:
+            try:
+                os.unlink(decrypted_path)
+            except OSError:  # pragma: no cover
+                pass
+            raise BundleError(
+                "this bundle decrypted and passed its integrity check, but what came out is not "
+                "a .zip archive. The collection script that produced it is not one this version "
+                "of OptivEdge reads.") from exc
         raise BundleError("this file is not a readable .zip archive") from exc
 
     try:
@@ -536,9 +598,18 @@ def open_bundle(source: Any) -> CollectionBundle:
             items=tuple(ok),
             skipped=tuple(skipped),
             unrecognized=tuple(unrecognized),
+            decrypted_path=decrypted_path,
+            encrypted_to_key_id=key_id,
         )
     except Exception:
         archive.close()
+        if decrypted_path:
+            # A REFUSED BUNDLE MUST NOT LEAVE ITS PLAINTEXT BEHIND. The caller never receives a
+            # CollectionBundle on this path, so nothing else can close it.
+            try:
+                os.unlink(decrypted_path)
+            except OSError:  # pragma: no cover
+                pass
         raise
 
 
@@ -555,5 +626,6 @@ __all__ = [
     "SCOPE_VSYS",
     "SOURCE_TYPES_A_BUNDLE_CANNOT_CARRY",
     "SUPPORTED_SCHEMA_VERSIONS",
+    "default_private_key_for",
     "open_bundle",
 ]

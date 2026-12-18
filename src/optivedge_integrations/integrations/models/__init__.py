@@ -95,6 +95,7 @@ from .high_availability import HighAvailabilityConfig
 from .panorama_registration import PanoramaRegistration
 from .master_key import MasterKey
 from .secret_fingerprint import SecretFingerprintKey
+from .scripted_collection import CollectionKey
 from .device_identification import (
     DeviceIdentificationState,
     RulebaseDeviceMatchVerdict,
@@ -270,6 +271,7 @@ __all__ = [
     "DeviceIdentificationState",
     "MasterKey",
     "SecretFingerprintKey",
+    "CollectionKey",
     "RulebaseDeviceMatchVerdict",
     "NtpSettings",
     "SnmpSettings",

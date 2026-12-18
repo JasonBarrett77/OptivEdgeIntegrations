@@ -24790,3 +24790,647 @@ class CollectionScriptIngestHygieneTests(_CollectionBundleFixture, TestCase):
             stage="", reason=BUNDLE_INGEST_RUN_REASON, message="ingesting")
 
         self.assertTrue(station_work_in_progress(station))
+
+
+class CollectionEnvelopeTests(SimpleTestCase):
+    """The encrypted wrapper a bundle travels in.
+
+    A BUNDLE IS A CUSTOMER'S WHOLE CONFIGURATION LEAVING THEIR NETWORK as a file they email. The
+    construction is assembled from AES-CBC and HMAC rather than taken off the shelf, because
+    Windows PowerShell 5.1 has no `AesGcm`, so each property it is supposed to have is checked
+    here rather than assumed from the shape of the code.
+    """
+
+    def setUp(self):
+        from optivedge_integrations.integrations.scripted_collection import envelope
+
+        self.envelope = envelope
+        self.pem, self.modulus, self.exponent = envelope.generate_keypair()
+        self.dir = tempfile.mkdtemp(prefix="envelope-tests-")
+        self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
+
+    def _paths(self, name):
+        import os as _os
+
+        return (_os.path.join(self.dir, f"{name}.plain"),
+                _os.path.join(self.dir, f"{name}.oeb"),
+                _os.path.join(self.dir, f"{name}.out"))
+
+    def _seal(self, data, name="b", key_id="testkey00001"):
+        src, enc, out = self._paths(name)
+        with open(src, "wb") as handle:
+            handle.write(data)
+        self.envelope.encrypt_to_path(
+            src, enc, key_id, self.modulus, self.exponent, script_version="1.0.0")
+        return src, enc, out
+
+    def test_a_bundle_survives_the_round_trip_at_every_awkward_length(self):
+        """PKCS7 AND THE BLOCK BOUNDARY ARE WHERE THIS BREAKS. A payload that is an exact
+        multiple of the block size still gets a whole padding block, and a reader that assumes
+        otherwise truncates the last sixteen bytes of every such bundle - which for a .zip is
+        the end of its central directory."""
+        for size in (0, 1, 15, 16, 17, 31, 32, 33, 4096, 4097):
+            with self.subTest(size=size):
+                data = bytes(range(256)) * (size // 256) + bytes(size % 256)
+                data = data[:size]
+                src, enc, out = self._seal(data, name=f"s{size}")
+                self.envelope.decrypt_to_path(enc, out, self.pem)
+                with open(out, "rb") as handle:
+                    self.assertEqual(handle.read(), data)
+
+    def test_sealing_the_same_bundle_twice_reuses_neither_the_iv_nor_the_key(self):
+        """A FIXED IV IN CBC LEAKS WHICH LEADING BLOCKS TWO ARCHIVES SHARE. Two collections from
+        one customer start with the same zip header, so a reused IV tells anyone holding both
+        exactly how far they agree - and a reused wrapped secret would make it worse. Both are
+        fresh per seal, and nothing else in this suite notices if they stop being: this was
+        measured by planting a zero IV, which passed every other test here."""
+        data = b"PK\x03\x04" + b"a" * 4096
+        _, first, _ = self._seal(data, name="iv1")
+        _, second, _ = self._seal(data, name="iv2")
+
+        def parts(path):
+            import json as _json
+
+            with open(path, "rb") as handle:
+                handle.readline()
+                header = _json.loads(handle.readline())
+                return header["wrapped_key"], handle.read(16), handle.read(32)
+
+        first_key, first_iv, first_block = parts(first)
+        second_key, second_iv, second_block = parts(second)
+
+        self.assertNotEqual(first_iv, second_iv, "the IV was reused")
+        self.assertNotEqual(first_key, second_key, "the wrapped secret was reused")
+        self.assertNotEqual(
+            first_block, second_block,
+            "identical plaintext produced an identical first ciphertext block")
+
+    def test_a_flipped_bit_in_the_payload_is_refused(self):
+        """ENCRYPT-THEN-MAC EARNS ITS KEEP HERE. Without the tag, CBC would decrypt a corrupted
+        payload into plausible-looking garbage and hand it to a zip reader."""
+        src, enc, out = self._seal(b"x" * 4096)
+        with open(enc, "rb") as handle:
+            blob = bytearray(handle.read())
+        blob[len(blob) // 2] ^= 0x01
+        with open(enc, "wb") as handle:
+            handle.write(bytes(blob))
+
+        with self.assertRaises(self.envelope.EnvelopeError) as caught:
+            self.envelope.decrypt_to_path(enc, out, self.pem)
+
+        self.assertIn("integrity check", str(caught.exception))
+
+    def test_a_refused_bundle_leaves_no_plaintext_behind(self):
+        """THE WHOLE POINT OF ENCRYPTING IT. A reader that writes plaintext and then reports a
+        failure has already put the configuration on disk."""
+        import os as _os
+
+        src, enc, out = self._seal(b"y" * 8192)
+        with open(enc, "r+b") as handle:
+            handle.seek(-8, 2)
+            handle.write(b"\x00" * 8)
+
+        with self.assertRaises(self.envelope.EnvelopeError):
+            self.envelope.decrypt_to_path(enc, out, self.pem)
+
+        self.assertFalse(_os.path.exists(out))
+
+    def test_a_truncated_bundle_is_refused_rather_than_part_read(self):
+        src, enc, out = self._seal(b"z" * 4096)
+        with open(enc, "rb") as handle:
+            blob = handle.read()
+        with open(enc, "wb") as handle:
+            handle.write(blob[:-40])
+
+        with self.assertRaises(self.envelope.EnvelopeError) as caught:
+            self.envelope.decrypt_to_path(enc, out, self.pem)
+
+        self.assertIn("truncated", str(caught.exception))
+
+    def test_the_wrong_key_is_refused_by_name_rather_than_by_padding_error(self):
+        src, enc, out = self._seal(b"q" * 1024, key_id="somekey00002")
+        other_pem, _, _ = self.envelope.generate_keypair()
+
+        with self.assertRaises(self.envelope.EnvelopeError) as caught:
+            self.envelope.decrypt_to_path(enc, out, other_pem)
+
+        self.assertIn("somekey00002", str(caught.exception))
+
+    def test_a_header_that_names_another_cipher_is_refused_not_honored(self):
+        """A READER THAT TAKES ITS ALGORITHM FROM THE FILE CAN BE TALKED INTO A WEAKER ONE. This
+        one implements exactly the construction the script writes and refuses anything else."""
+        import json as _json
+
+        src, enc, out = self._seal(b"w" * 512)
+        with open(enc, "rb") as handle:
+            magic = handle.readline()
+            header = _json.loads(handle.readline())
+            body = handle.read()
+        header["cipher"] = "AES-128-CBC"
+        with open(enc, "wb") as handle:
+            handle.write(magic + _json.dumps(header).encode("utf-8") + b"\n" + body)
+
+        with self.assertRaises(self.envelope.EnvelopeError) as caught:
+            self.envelope.decrypt_to_path(enc, out, self.pem)
+
+        self.assertIn("AES-256-CBC", str(caught.exception))
+
+    def test_a_future_format_version_is_refused_with_its_number(self):
+        import json as _json
+
+        src, enc, out = self._seal(b"v" * 512)
+        with open(enc, "rb") as handle:
+            magic = handle.readline()
+            header = _json.loads(handle.readline())
+            body = handle.read()
+        header["version"] = 99
+        with open(enc, "wb") as handle:
+            handle.write(magic + _json.dumps(header).encode("utf-8") + b"\n" + body)
+
+        with self.assertRaises(self.envelope.EnvelopeError) as caught:
+            self.envelope.decrypt_to_path(enc, out, self.pem)
+
+        self.assertIn("99", str(caught.exception))
+
+    def test_a_plain_zip_is_not_mistaken_for_an_envelope(self):
+        import os as _os
+
+        path = _os.path.join(self.dir, "plain.zip")
+        with open(path, "wb") as handle:
+            handle.write(b"PK\x03\x04and the rest")
+
+        self.assertFalse(self.envelope.looks_encrypted(path))
+
+    def test_the_header_names_the_key_without_the_key_being_needed(self):
+        """A BUNDLE NOBODY CAN OPEN MUST STILL SAY WHICH KEY IT WANTS, or an operator holding the
+        wrong deployment's archive has nothing to go on."""
+        src, enc, out = self._seal(b"n" * 256, key_id="abcdef012345")
+
+        header = self.envelope.peek_header(enc)
+
+        self.assertEqual(header.key_id, "abcdef012345")
+        self.assertEqual(header.script_version, "1.0.0")
+
+    def test_the_header_does_not_carry_the_client_name(self):
+        """THE HEADER IS THE ONE PART ANYBODY CAN READ. Whose configuration this is, is exactly
+        what should not be legible to whoever intercepts the file."""
+        src, enc, out = self._seal(b"m" * 256)
+        with open(enc, "rb") as handle:
+            handle.readline()
+            header = handle.readline().decode("utf-8")
+
+        self.assertNotIn("client", header)
+
+
+class GoldenPowerShellBundleTests(SimpleTestCase):
+    """A bundle produced by REAL Windows PowerShell 5.1, committed, and opened here.
+
+    THE FORMAT HAS TWO IMPLEMENTATIONS AND THEY MUST AGREE BYTE FOR BYTE. `encrypt_to_path` is
+    Python and every other test drives it, so on its own it proves only that this module agrees
+    with itself. This fixture was written by `Protect-BundleArchive` running under PowerShell
+    5.1.26100.10248 on .NET Framework, and is the only thing here that fails if the script and
+    the reader drift apart.
+    """
+
+    @classmethod
+    def _fixtures(cls):
+        from pathlib import Path as _Path
+
+        from optivedge_integrations.integrations.scripted_collection import envelope
+
+        return _Path(envelope.__file__).parent / "tests" / "fixtures"
+
+    def test_the_powershell_bundle_decrypts_and_is_the_bundle_it_claims_to_be(self):
+        import json as _json
+        import os as _os
+
+        from optivedge_integrations.integrations.scripted_collection import envelope
+        from optivedge_integrations.integrations.scripted_collection.ingest import open_bundle
+
+        fixtures = self._fixtures()
+        key = _json.loads((fixtures / "test-collection-key.json").read_text())
+        pem = b"\n".join(
+            line for line in (fixtures / "test-collection-key.pem").read_bytes().splitlines()
+            if not line.startswith(b"#"))
+
+        directory = tempfile.mkdtemp(prefix="golden-")
+        self.addCleanup(shutil.rmtree, directory, ignore_errors=True)
+        out = _os.path.join(directory, "golden.zip")
+
+        header = envelope.decrypt_to_path(
+            str(fixtures / "golden-bundle.oeb"), out, pem)
+        self.assertEqual(header.key_id, key["key_id"])
+
+        with open_bundle(out) as bundle:
+            self.assertEqual([s.hostname for s in bundle.stations], ["panorama.golden"])
+            self.assertEqual(len(bundle.items), 1)
+            response = bundle.response_for(bundle.items[0])
+
+        entry = response.response["response"]["result"]["devices"]["entry"][0]
+        self.assertEqual(entry["serial"], "0009C100GOLD")
+
+    def test_the_powershell_archive_really_does_hold_backslash_entry_names(self):
+        """THE MEASUREMENT THIS FIXTURE EXISTS TO PIN. Appendix 4.4.17.1 of the zip specification
+        requires forward slashes in entry names. `CreateFromDirectory` on .NET Framework writes
+        BACKSLASHES, and a reader that matches `namelist()` by string equality against a manifest
+        path finds nothing at all - which is what happened to the first real bundle, after
+        forty-eight tests built on fixtures that wrote the compliant separator and passed."""
+        import json as _json
+        import os as _os
+        import zipfile as _zipfile
+
+        from optivedge_integrations.integrations.scripted_collection import envelope
+
+        fixtures = self._fixtures()
+        pem = b"\n".join(
+            line for line in (fixtures / "test-collection-key.pem").read_bytes().splitlines()
+            if not line.startswith(b"#"))
+        directory = tempfile.mkdtemp(prefix="golden-sep-")
+        self.addCleanup(shutil.rmtree, directory, ignore_errors=True)
+        out = _os.path.join(directory, "golden.zip")
+        envelope.decrypt_to_path(str(fixtures / "golden-bundle.oeb"), out, pem)
+
+        with _zipfile.ZipFile(out) as archive:
+            names = archive.namelist()
+
+        self.assertIn("stations\\panorama.golden\\station\\show_devices_all.xml", names)
+        self.assertNotIn("stations/panorama.golden/station/show_devices_all.xml", names)
+
+    def test_the_committed_key_is_marked_as_a_test_key(self):
+        """A PEM IN A REPOSITORY IS A LIABILITY UNLESS IT SAYS WHAT IT IS."""
+        text = (self._fixtures() / "test-collection-key.pem").read_bytes().decode("ascii")
+
+        self.assertIn("A TEST KEY", text)
+        self.assertIn("never will", text)
+
+    def test_python_and_powershell_produce_the_same_header_fields(self):
+        """Not byte equality - the wrapped key and IV are random - but the SHAPE must match, or a
+        reader written against one end silently rejects the other."""
+        import json as _json
+        import os as _os
+
+        from optivedge_integrations.integrations.scripted_collection import envelope
+
+        fixtures = self._fixtures()
+        key = _json.loads((fixtures / "test-collection-key.json").read_text())
+        with open(fixtures / "golden-bundle.oeb", "rb") as handle:
+            self.assertEqual(handle.readline().rstrip(b"\n"), envelope.MAGIC)
+            from_powershell = _json.loads(handle.readline())
+
+        directory = tempfile.mkdtemp(prefix="golden-")
+        self.addCleanup(shutil.rmtree, directory, ignore_errors=True)
+        src = _os.path.join(directory, "x.zip")
+        enc = _os.path.join(directory, "x.oeb")
+        with open(src, "wb") as handle:
+            handle.write(b"PK\x03\x04")
+        envelope.encrypt_to_path(
+            src, enc, key["key_id"], key["modulus_b64"], key["exponent_b64"],
+            script_version="1.0.0")
+        with open(enc, "rb") as handle:
+            handle.readline()
+            from_python = _json.loads(handle.readline())
+
+        self.assertEqual(sorted(from_powershell), sorted(from_python))
+        for field in ("format", "version", "cipher", "mac", "key_wrap", "key_id",
+                      "script_version"):
+            self.assertEqual(from_powershell[field], from_python[field], field)
+
+
+class CollectionKeyTests(TestCase):
+    """The keypair a deployment encrypts its bundles to."""
+
+    def test_generating_a_key_retires_the_one_before_it(self):
+        """TWO ACTIVE KEYS WOULD MAKE WHICH ONE A SCRIPT CARRIES DEPEND ON ORDERING."""
+        from optivedge_integrations.integrations.models import CollectionKey
+
+        first = CollectionKey.generate(label="Contoso")
+        second = CollectionKey.generate(label="Fabrikam")
+
+        first.refresh_from_db()
+        self.assertIsNotNone(first.retired_at)
+        self.assertEqual(CollectionKey.active(), second)
+        self.assertEqual(CollectionKey.objects.filter(retired_at__isnull=True).count(), 1)
+
+    def test_a_retired_key_still_opens_the_bundles_it_was_built_into(self):
+        """A CUSTOMER WHO GOT A SCRIPT IN MARCH MAY SEND THE ARCHIVE IN JUNE. Generating a new
+        key must not make the one in their hands useless."""
+        import os as _os
+
+        from optivedge_integrations.integrations.models import CollectionKey
+        from optivedge_integrations.integrations.scripted_collection import envelope
+
+        old = CollectionKey.generate()
+        CollectionKey.generate()
+        old.refresh_from_db()
+        self.assertIsNotNone(old.retired_at)
+
+        directory = tempfile.mkdtemp(prefix="retired-key-")
+        self.addCleanup(shutil.rmtree, directory, ignore_errors=True)
+        src, enc, out = (_os.path.join(directory, n) for n in ("a.zip", "a.oeb", "a.out"))
+        with open(src, "wb") as handle:
+            handle.write(b"still readable")
+        envelope.encrypt_to_path(
+            src, enc, old.key_id, old.public_modulus_b64, old.public_exponent_b64)
+
+        envelope.decrypt_to_path(enc, out, old.private_key_pem.encode("ascii"))
+
+        with open(out, "rb") as handle:
+            self.assertEqual(handle.read(), b"still readable")
+
+    def test_the_script_literal_is_the_three_fields_the_script_splits(self):
+        from optivedge_integrations.integrations.models import CollectionKey
+
+        key = CollectionKey.generate()
+
+        parts = key.script_literal.split("|")
+        self.assertEqual(len(parts), 3)
+        self.assertEqual(parts[0], key.key_id)
+        self.assertEqual(parts[1], key.public_modulus_b64)
+
+    def test_a_quote_can_never_reach_the_generated_script(self):
+        """THE LITERAL SITS INSIDE A POWERSHELL SINGLE-QUOTED STRING. A quote in it would produce
+        a script the customer cannot parse; base64 cannot contain one, and this is what keeps
+        that from being an assumption."""
+        from optivedge_integrations.integrations.scripted_collection.envelope import (
+            public_key_literal)
+
+        with self.assertRaises(ValueError):
+            public_key_literal("key'id", "AAAA", "AQAB")
+        with self.assertRaises(ValueError):
+            public_key_literal("keyid", "AA|AA", "AQAB")
+
+
+class EncryptedBundleIngestTests(_CollectionBundleFixture, TestCase):
+    """An encrypted bundle, read back through the same reader a plaintext one goes through."""
+
+    def setUp(self):
+        from optivedge_integrations.integrations.models import CollectionKey
+
+        self.key = CollectionKey.generate(label="Encrypted ingest tests")
+        self.dir = tempfile.mkdtemp(prefix="encrypted-ingest-")
+        self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
+
+    def _sealed(self, files=None, *, key=None, **kwargs):
+        """A real bundle, encrypted to `key`, on disk. Returns its path."""
+        import os as _os
+
+        from optivedge_integrations.integrations.scripted_collection import envelope
+
+        key = key or self.key
+        files = self._files() if files is None else files
+        plain = _os.path.join(self.dir, "bundle.zip")
+        with open(plain, "wb") as handle:
+            handle.write(self._bundle_bytes(files, **kwargs).getvalue())
+        sealed = _os.path.join(self.dir, "bundle.oeb")
+        envelope.encrypt_to_path(
+            plain, sealed, key.key_id, key.public_modulus_b64, key.public_exponent_b64,
+            script_version="1.0.0")
+        _os.unlink(plain)
+        return sealed
+
+    def test_an_encrypted_bundle_ingests_exactly_as_a_plaintext_one_does(self):
+        from optivedge_integrations.integrations.models import Appliance, ManagementStation
+        from optivedge_integrations.integrations.platforms.pan_os.flows import (
+            ingest_collection_bundle)
+        from optivedge_integrations.integrations.scripted_collection.ingest import open_bundle
+
+        with open_bundle(self._sealed()) as bundle:
+            self.assertEqual(bundle.encrypted_to_key_id, self.key.key_id)
+            results = ingest_collection_bundle(bundle)
+
+        self.assertEqual(len(results), 1)
+        station = ManagementStation.objects.get(hostname=self.HOSTNAME)
+        self.assertEqual(
+            sorted(Appliance.objects.filter(management_station=station)
+                   .values_list("serial_number", flat=True)),
+            sorted([self.SERIAL_A, self.SERIAL_B]))
+
+    def test_the_decrypted_plaintext_is_deleted_when_the_bundle_closes(self):
+        """THE WHOLE CONFIGURATION IN THE CLEAR, SITTING IN A TEMP DIRECTORY, is what this
+        prevents. `zipfile` seeks, so the decrypt has to land on disk - it must not stay there."""
+        import os as _os
+
+        from optivedge_integrations.integrations.scripted_collection.ingest import open_bundle
+
+        sealed = self._sealed()
+        with open_bundle(sealed) as bundle:
+            plaintext = bundle.decrypted_path
+            self.assertTrue(plaintext)
+            self.assertTrue(_os.path.exists(plaintext))
+
+        self.assertFalse(_os.path.exists(plaintext))
+
+    def test_a_bundle_refused_after_decrypting_still_takes_its_plaintext_with_it(self):
+        """A BUNDLE CAN DECRYPT PERFECTLY AND STILL BE REFUSED - an unreadable manifest, an
+        unsupported schema. The caller never gets a bundle to close on that path."""
+        import glob as _glob
+        import os as _os
+
+        from optivedge_integrations.integrations.scripted_collection.ingest import (
+            BundleError, open_bundle)
+
+        sealed = self._sealed(schema_version=99)
+        with self.assertRaises(BundleError):
+            open_bundle(sealed)
+
+        self.assertEqual(_glob.glob(_os.path.join(self.dir, "*.plain")), [])
+
+    def test_a_bundle_for_a_key_this_deployment_does_not_hold_says_so_by_name(self):
+        """THE OPERATOR CANNOT FIX THIS, so the message has to say what happened rather than
+        offer a retry: the archive was encrypted somewhere else and nobody here can open it."""
+        from optivedge_integrations.integrations.models import CollectionKey
+        from optivedge_integrations.integrations.scripted_collection.ingest import (
+            BundleError, open_bundle)
+
+        stranger = CollectionKey.generate(label="another deployment")
+        sealed = self._sealed(key=stranger)
+        CollectionKey.objects.filter(pk=stranger.pk).delete()
+
+        with self.assertRaises(BundleError) as caught:
+            open_bundle(sealed)
+
+        self.assertIn(stranger.key_id, str(caught.exception))
+        self.assertIn("does not hold", str(caught.exception))
+
+    def test_a_plaintext_archive_is_still_accepted(self):
+        """THE PLAIN FOLDER IS LEFT ON THE CUSTOMER'S MACHINE DELIBERATELY, so a re-zipped
+        plaintext archive is something an operator will sometimes be handed. Refusing it would
+        turn a transport protection into a gate on getting the work done."""
+        import os as _os
+
+        from optivedge_integrations.integrations.scripted_collection.ingest import open_bundle
+
+        plain = _os.path.join(self.dir, "plain-bundle.zip")
+        with open(plain, "wb") as handle:
+            handle.write(self._bundle_bytes(self._files()).getvalue())
+
+        with open_bundle(plain) as bundle:
+            self.assertEqual(bundle.encrypted_to_key_id, "")
+            self.assertEqual(bundle.decrypted_path, "")
+            self.assertTrue(bundle.items)
+
+    def test_an_archive_re_zipped_by_hand_with_forward_slashes_still_reads(self):
+        """THE OTHER SEPARATOR MUST ALSO WORK. A customer who re-zips the plain folder - with
+        Explorer, or on a Mac, or with a compliant tool - produces forward slashes, and the
+        archive is just as valid. Neither separator can be assumed."""
+        import os as _os
+
+        from optivedge_integrations.integrations.scripted_collection.ingest import open_bundle
+
+        files = self._files()
+        plain = _os.path.join(self.dir, "hand-zipped.zip")
+        with open(plain, "wb") as handle:
+            handle.write(self._bundle_bytes(files, separator="/").getvalue())
+
+        with open_bundle(plain) as bundle:
+            self.assertEqual(len(bundle.items), len(files))
+            # Not merely located - READ, because locating is the half that already worked.
+            self.assertTrue(bundle.read_bytes(bundle.items[0]))
+
+    def test_something_that_decrypts_but_is_not_a_zip_is_named_as_such(self):
+        """DISTINGUISHABLE FROM 'not a zip'. The integrity check passed, so the file is intact and
+        was encrypted to this deployment - what came out simply is not a bundle."""
+        import os as _os
+
+        from optivedge_integrations.integrations.scripted_collection import envelope
+        from optivedge_integrations.integrations.scripted_collection.ingest import (
+            BundleError, open_bundle)
+
+        src = _os.path.join(self.dir, "notazip.bin")
+        with open(src, "wb") as handle:
+            handle.write(b"this is not an archive at all")
+        sealed = _os.path.join(self.dir, "notazip.oeb")
+        envelope.encrypt_to_path(
+            src, sealed, self.key.key_id, self.key.public_modulus_b64,
+            self.key.public_exponent_b64)
+
+        with self.assertRaises(BundleError) as caught:
+            open_bundle(sealed)
+
+        self.assertIn("passed its integrity check", str(caught.exception))
+
+
+class CollectionScriptKeyPageTests(_CollectionBundleFixture, TestCase):
+    """The key panel on the Collection Script page."""
+
+    def test_with_no_key_the_page_says_the_archive_will_be_plaintext(self):
+        response = self.client.get(reverse("collection_script"))
+
+        self.assertContains(response, "No key exists")
+        self.assertContains(response, "plaintext")
+
+    def test_generating_a_key_makes_one_and_names_it(self):
+        from optivedge_integrations.integrations.models import CollectionKey
+
+        response = self.client.post(
+            reverse("collection_script"),
+            {"action": "generate_key", "client_name": "Contoso Manufacturing"})
+
+        self.assertRedirects(response, reverse("collection_script"))
+        key = CollectionKey.active()
+        self.assertIsNotNone(key)
+        self.assertEqual(key.label, "Contoso Manufacturing")
+        self.assertIn(key.key_id,
+                      " ".join(m.message for m in response.wsgi_request._messages))
+
+    def test_a_downloaded_script_carries_the_active_key(self):
+        import io as _io
+        import zipfile as _zipfile
+
+        from optivedge_integrations.integrations.models import CollectionKey
+
+        key = CollectionKey.generate()
+
+        response = self.client.post(
+            reverse("collection_script"), {"client_name": "Contoso Manufacturing"})
+
+        with _zipfile.ZipFile(_io.BytesIO(response.content)) as archive:
+            script = archive.read(
+                "OptivEdge-Collection/Collect-OptivEdgeConfiguration.ps1").decode("utf-8")
+            instructions = archive.read(
+                "OptivEdge-Collection/Instructions.txt").decode("utf-8")
+
+        self.assertIn(key.script_literal, script)
+        self.assertNotIn("__OPTIVEDGE_PUBLIC_KEY__", script)
+        self.assertIn("ENCRYPTED", instructions)
+
+    def test_downloading_with_no_key_warns_that_the_archive_is_plaintext(self):
+        """NOT REFUSED - an engagement may agree its own transfer - but never silent."""
+        import io as _io
+        import zipfile as _zipfile
+
+        response = self.client.post(
+            reverse("collection_script"), {"client_name": "Contoso Manufacturing"})
+
+        warnings_text = " ".join(m.message for m in response.wsgi_request._messages)
+        self.assertIn("PLAINTEXT", warnings_text)
+        with _zipfile.ZipFile(_io.BytesIO(response.content)) as archive:
+            script = archive.read(
+                "OptivEdge-Collection/Collect-OptivEdgeConfiguration.ps1").decode("utf-8")
+            instructions = archive.read(
+                "OptivEdge-Collection/Instructions.txt").decode("utf-8")
+
+        # THE TOKEN IS LEFT IN PLACE, which is what makes the script write a plaintext archive.
+        self.assertIn("__OPTIVEDGE_PUBLIC_KEY__", script)
+        self.assertNotIn("ENCRYPTED", instructions)
+
+    def test_an_encrypted_bundle_previews_and_ingests_through_the_page(self):
+        """THE WHOLE PATH AN OPERATOR ACTUALLY TAKES. The flow is covered elsewhere; this is the
+        upload, the preview naming the key, the ingest, and nothing left in the temp directory."""
+        import os as _os
+        import tempfile as _tempfile
+
+        from django.contrib.auth import get_user_model
+        from django.core.files.uploadedfile import SimpleUploadedFile
+
+        from optivedge_integrations.integrations.models import CollectionKey, ManagementStation
+        from optivedge_integrations.integrations.scripted_collection import envelope
+
+        self._clean_up_previews()
+        user = get_user_model().objects.create_user(
+            username="encrypted-page", password="x", is_staff=True, is_superuser=True)
+        self.client.force_login(user)
+        key = CollectionKey.generate(label="Page test")
+
+        work = _tempfile.mkdtemp(prefix="page-encrypted-")
+        self.addCleanup(shutil.rmtree, work, ignore_errors=True)
+        plain = _os.path.join(work, "b.zip")
+        sealed = _os.path.join(work, "b.oeb")
+        with open(plain, "wb") as handle:
+            handle.write(self._bundle_bytes(self._files()).getvalue())
+        envelope.encrypt_to_path(
+            plain, sealed, key.key_id, key.public_modulus_b64, key.public_exponent_b64,
+            script_version="1.0.0")
+        with open(sealed, "rb") as handle:
+            upload = SimpleUploadedFile(
+                "collection.oeb", handle.read(), content_type="application/octet-stream")
+
+        preview = self.client.post(reverse("collection_script"), {
+            "action": "preview", "bundle": upload})
+
+        self.assertEqual(preview.status_code, 200)
+        self.assertContains(preview, key.key_id)
+        self.assertContains(preview, "opened and verified")
+
+        # The directory the preview put the upload in, so the assertion below names THIS
+        # ingest's temp space rather than the whole temp area, which other tests also use.
+        held = self.client.session["collection_bundle"]["directory"]
+        self.assertTrue(_os.path.isdir(held))
+
+        ingest = self.client.post(reverse("collection_script"), {"action": "ingest"})
+
+        self.assertEqual(ingest.status_code, 302)
+        self.assertTrue(ManagementStation.objects.filter(hostname=self.HOSTNAME).exists())
+        # NOT ONE DECRYPTED BYTE LEFT once the ingest is done - neither the upload nor the
+        # plaintext it was decrypted to.
+        self.assertFalse(_os.path.exists(held))
+
+    def test_a_new_key_retires_the_old_one_and_the_page_counts_it(self):
+        from optivedge_integrations.integrations.models import CollectionKey
+
+        CollectionKey.generate()
+        self.client.post(reverse("collection_script"), {"action": "generate_key"})
+
+        response = self.client.get(reverse("collection_script"))
+
+        self.assertContains(response, "1 retired key kept")

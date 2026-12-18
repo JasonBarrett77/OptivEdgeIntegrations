@@ -108,6 +108,67 @@ try {
     Check 'archive written' (Test-Path $archive) $true
     Check 'scope file kept' (Test-Path $scopePath) $true
 
+    Write-Host '-- encryption --'
+    # The committed test key. It opens the golden bundle in tests\fixtures and nothing else:
+    # a deployment generates its own, and this one has never encrypted a real configuration.
+    $keyFile = Join-Path $PSScriptRoot 'fixtures\test-collection-key.json'
+    $key = Get-Content -LiteralPath $keyFile -Raw | ConvertFrom-Json
+    $literal = '{0}|{1}|{2}' -f $key.key_id, $key.modulus_b64, $key.exponent_b64
+
+    $parsed = ConvertFrom-PublicKeyLiteral -Literal $literal
+    Check 'key id parsed'   $parsed.KeyId $key.key_id
+    Check 'modulus parsed'  $parsed.Modulus $key.modulus_b64
+
+    # A MALFORMED KEY MUST THROW, NOT SILENTLY PRODUCE A FILE NOBODY CAN OPEN.
+    $threw = $false
+    try { ConvertFrom-PublicKeyLiteral -Literal 'only|two' | Out-Null } catch { $threw = $true }
+    Check 'malformed key refused' $threw $true
+
+    $sealed = Protect-BundleArchive -ArchivePath $archive -KeyLiteral $literal
+    Check 'sealed written'  (Test-Path $sealed) $true
+    Check 'sealed extension' ([System.IO.Path]::GetExtension($sealed)) '.oeb'
+    # THE PLAINTEXT ARCHIVE IS STILL THERE AT THIS LEVEL - Invoke-CollectMode removes it, not
+    # this function, because a caller that encrypts to a second destination should not lose
+    # its input.
+    Check 'input untouched' (Test-Path $archive) $true
+
+    $bytes = [System.IO.File]::ReadAllBytes($sealed)
+    $firstLine = [System.Text.Encoding]::UTF8.GetString($bytes, 0, 18)
+    Check 'magic line'      $firstLine 'OPTIVEDGE-BUNDLE-1'
+    # It must be longer than its input: header, IV, padding and the tag all add to it, and an
+    # output the same size as the input would mean nothing was encrypted at all.
+    Check 'grew by overhead' ((Get-Item $sealed).Length -gt (Get-Item $archive).Length) $true
+
+    $text = [System.Text.Encoding]::UTF8.GetString($bytes)
+    $headerEnd = $text.IndexOf("`n", 19)
+    $header = $text.Substring(19, $headerEnd - 19) | ConvertFrom-Json
+    Check 'header key id'   $header.key_id $key.key_id
+    Check 'header cipher'   $header.cipher 'AES-256-CBC'
+    Check 'header mac'      $header.mac 'HMAC-SHA256'
+    Check 'header wrap'     $header.key_wrap 'RSA-OAEP-SHA256'
+    # The client name must NEVER be in the header: it is the one part an interceptor can read.
+    Check 'no client name'  ($header.PSObject.Properties.Name -contains 'client_name') $false
+
+    # AND THE PAYLOAD MUST NOT BE THE ARCHIVE. A zip starts PK; if those bytes survive anywhere
+    # past the header then something was copied rather than encrypted.
+    $afterHeader = $headerEnd + 1
+    $pk = [System.Text.Encoding]::ASCII.GetString($bytes, $afterHeader + 16, 2)
+    Check 'payload not plain' ($pk -ne 'PK') $true
+
+    # SEALING THE SAME INPUT TWICE MUST REUSE NOTHING. A fixed IV in CBC tells anyone holding two
+    # of a customer's archives how far their leading blocks agree, and a reused wrapped secret
+    # would be worse. Measured here because nothing else in either suite notices.
+    $again = Protect-BundleArchive -ArchivePath $archive -KeyLiteral $literal
+    $secondBytes = [System.IO.File]::ReadAllBytes($again)
+    $secondText = [System.Text.Encoding]::UTF8.GetString($secondBytes)
+    $secondEnd = $secondText.IndexOf("`n", 19)
+    $secondHeader = $secondText.Substring(19, $secondEnd - 19) | ConvertFrom-Json
+    Check 'wrapped key fresh' ($secondHeader.wrapped_key -ne $header.wrapped_key) $true
+    $ivOne = [Convert]::ToBase64String($bytes, $headerEnd + 1, 16)
+    $ivTwo = [Convert]::ToBase64String($secondBytes, $secondEnd + 1, 16)
+    Check 'iv fresh'           ($ivOne -ne $ivTwo) $true
+    Remove-Item -LiteralPath $again -Force
+
     Write-Host ''
     if ($script:Failures -eq 0) { Write-Host 'ALL PASS' -ForegroundColor Green }
     else { Write-Host ("{0} FAILURE(S)" -f $script:Failures) -ForegroundColor Red; exit 1 }
@@ -115,4 +176,5 @@ try {
 finally {
     Remove-Item $work -Recurse -Force -ErrorAction SilentlyContinue
     Remove-Item ($work + '.zip') -Force -ErrorAction SilentlyContinue
+    Remove-Item ($work + '.oeb') -Force -ErrorAction SilentlyContinue
 }

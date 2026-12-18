@@ -15,6 +15,61 @@
                         archive here.
                     </p>
 
+                    <div class="border border-slate-200">
+                        <div class="flex items-center justify-between bg-slate-50 px-3 py-2">
+                            <h2 class="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wide text-slate-600">
+                                {% lucide "shield" class="h-3.5 w-3.5" %}
+                                Encryption key
+                            </h2>
+                            {% if collection_key %}
+                                <span class="font-mono text-xs text-slate-500">{{ collection_key.key_id }}</span>
+                            {% endif %}
+                        </div>
+                        <div class="space-y-2 px-3 py-3 text-sm text-slate-700">
+                            {% if collection_key %}
+                                <p>
+                                    Scripts downloaded below encrypt the archive to this key, and
+                                    only this deployment can open it. Generated
+                                    {{ collection_key.created_at|date:"j M Y" }}{% if collection_key.label %}
+                                    for {{ collection_key.label }}{% endif %}.
+                                </p>
+                                <p class="text-xs text-slate-500">
+                                    The private half lives in this database and nowhere else.
+                                    Lose the database and every archive encrypted to this key
+                                    becomes unreadable — by anyone.
+                                </p>
+                            {% else %}
+                                <p class="text-amber-700">
+                                    No key exists, so a script downloaded now produces a
+                                    <span class="font-medium">plaintext</span> archive: the
+                                    customer's entire configuration, readable by whoever gets
+                                    the file.
+                                </p>
+                            {% endif %}
+                            {% if retired_keys %}
+                                <p class="text-xs text-slate-500">
+                                    {{ retired_keys|length }} retired key{{ retired_keys|pluralize }} kept, so
+                                    archives from scripts handed out earlier still open.
+                                </p>
+                            {% endif %}
+                            <form method="post">
+                                {% csrf_token %}
+                                <input type="hidden" name="action" value="generate_key">
+                                <button type="submit" class="inline-flex h-8 items-center justify-center gap-1.5 border border-slate-300 bg-white px-3 text-sm font-medium whitespace-nowrap text-slate-700 hover:bg-slate-50 focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-blue-500/20">
+                                    {% lucide "plus" class="h-4 w-4" %}
+                                    {% if collection_key %}Generate a new key{% else %}Generate a key{% endif %}
+                                </button>
+                            </form>
+                            {% if collection_key %}
+                                <p class="text-xs text-slate-500">
+                                    A new key retires this one for future downloads. Anyone already
+                                    holding a script keeps using the key it was built with, so
+                                    their archive still opens.
+                                </p>
+                            {% endif %}
+                        </div>
+                    </div>
+
                     <form method="post" class="space-y-3">
                         {% csrf_token %}
                         <div>
@@ -106,8 +161,16 @@
                                 Group Policy, nothing will run it</span> and they will need to tell you.
                             </li>
                             <li>
-                                <span class="font-medium">The archive is not encrypted yet.</span>
-                                Agree how it comes back before they send it.
+                                {% if collection_key %}
+                                    <span class="font-medium">The archive comes back encrypted</span>
+                                    as a <span class="font-mono text-xs">.oeb</span> file — that is
+                                    the one to send. The plain files stay in the folder on their
+                                    machine so they can see exactly what was collected.
+                                {% else %}
+                                    <span class="font-medium">The archive is not encrypted.</span>
+                                    No key has been generated, so agree how it comes back before
+                                    they send it.
+                                {% endif %}
                             </li>
                         </ul>
                     </div>
@@ -125,6 +188,19 @@
                                         run on {{ bundle_preview.collected_on|default:"an unnamed machine" }}.
                                         Nothing has been written yet.
                                     </p>
+                                    {% if bundle_preview.encrypted_to_key_id %}
+                                        <p class="mt-0.5 flex items-center gap-1 text-xs text-slate-500">
+                                            {% lucide "shield" class="h-3 w-3" %}
+                                            Encrypted to key
+                                            <span class="font-mono">{{ bundle_preview.encrypted_to_key_id }}</span>,
+                                            opened and verified.
+                                        </p>
+                                    {% else %}
+                                        <p class="mt-0.5 flex items-center gap-1 text-xs text-amber-700">
+                                            {% lucide "triangle-alert" class="h-3 w-3" %}
+                                            This archive was not encrypted.
+                                        </p>
+                                    {% endif %}
                                 </div>
                                 <div class="space-y-3 px-3 py-3 text-sm text-slate-700">
                                     <dl class="space-y-1.5">

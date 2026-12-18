@@ -41,6 +41,9 @@ says nothing. `Test-PanSuccess` reads the first 512 bytes of the file rather tha
 
 ## The bundle
 
+What comes back is `<folder>.oeb` when the script was generated with a key, and `<folder>.zip`
+when it was not. Inside - after decryption, in the first case - is the same tree either way:
+
 ```
 manifest.json                 schema version, stations, one record per item, ok or not
 state.json                    resume state; also the source of the manifest's item records
@@ -89,8 +92,9 @@ from `ApplicationEnvironment` - and returns a .zip holding the script, the launc
 instructions, under an `OptivEdge-Collection/` folder so nothing scatters into a Downloads
 directory.
 
-`generator.py` substitutes two tokens in the script and prepends a header to the instructions.
-Three things it has to get right, each with a test:
+`generator.py` substitutes three tokens in the script - the client name, the date, and the
+deployment's public key - and prepends a header to the instructions. Four things it has to get
+right, each with a test:
 
 * **The source file stays runnable.** Substitution is by token, not by template engine, so the
   committed `.ps1` is a valid script that the test suite exercises. The script decides whether
@@ -99,6 +103,62 @@ Three things it has to get right, each with a test:
   PowerShell string the name sits in, and the customer would get a script that cannot parse.
 * **CRLF survives.** Files are read and written as bytes; text mode would rewrite the line
   endings, and a `.cmd` with bare LF misbehaves under cmd.exe.
+* **No public key means a plaintext archive, and it is said out loud.** Generating with no key
+  leaves `__OPTIVEDGE_PUBLIC_KEY__` in place, which is what the committed script carries and is
+  why it runs and tests offline. The page WARNS when it hands out such a script rather than
+  refusing: an engagement may agree its own transfer, but nobody should find out afterwards.
+
+## Encryption
+
+The archive leaves the customer's network as a file they email or upload, and it holds every
+rule, address object, administrator and authentication profile on the estate. So it is encrypted
+to a key only this deployment holds. `envelope.py` is the format; `Protect-BundleArchive` is the
+customer end.
+
+* **The primitives are chosen by what .NET Framework has.** Windows PowerShell 5.1 has no
+  `AesGcm`, so there is no one-pass AEAD, and no `ImportSubjectPublicKeyInfo`, so the script
+  cannot be handed a PEM. What is left and is sound: **AES-256-CBC** for the payload,
+  **HMAC-SHA256** over it, **RSA-OAEP-SHA256** to wrap the keys, and the public key delivered as
+  raw modulus and exponent, which `RSAParameters` takes directly.
+* **One wrapped secret, split in two.** 64 random bytes are wrapped in a single RSA operation;
+  the first 32 encrypt and the last 32 authenticate. Separate keys for the two jobs without a
+  second asymmetric operation or a KDF the script would also have to implement.
+* **Encrypt-then-MAC, and the tag covers the header and the IV as well as the ciphertext.** On
+  the writing end the streams are chained - plaintext into AES, AES output into HMAC, HMAC into
+  the file - so the header and IV pass through the HMAC unencrypted and are still covered.
+  `FlushFinalBlock` CASCADES: flushing the AES stream flushes the HMAC stream beneath it, which
+  is what populates the tag. Calling it on both throws.
+* **The reader verifies the whole file before it produces one byte of plaintext.** The tag is at
+  the end, so `decrypt_to_path` reads the file twice. One pass would be cheaper and would hand a
+  zip parser attacker-chosen bytes before the tag was ever checked.
+* **The algorithms in the header are checked, not read.** A reader that takes its cipher from the
+  file it is opening can be talked into a weaker one. This reader implements one construction and
+  refuses anything claiming to be another.
+* **The header names the key but not the client.** A bundle nobody can open must still be able to
+  say WHICH key it wants, so `key_id` and `script_version` are in the clear. Whose configuration
+  it is, is not: the header is the one part an interceptor can read.
+* **Keys are retired, never replaced.** A customer may run a script generated in March and send
+  the archive in June. `CollectionKey.generate()` retires the active key and keeps it, so old
+  bundles still open while new scripts carry the new key.
+* **The private key is stored in the clear, and that is a deliberate statement.** It sits in the
+  same database as every configuration it would decrypt, already normalized into rows. Encrypting
+  it with a secret kept beside it protects nothing. The key is exactly as protected as the
+  database file, and the database is the thing to protect.
+* **This is confidentiality, not authenticity.** Anyone holding the public key - which is in a
+  script the customer has - can produce an envelope this deployment will open. An ingested bundle
+  is trusted as far as the person who sent it, the same as the plaintext archive it replaces.
+* **Plaintext archives are still accepted.** The plain folder is left on the customer's machine
+  on purpose, so a re-zipped plaintext archive is something an operator will sometimes be handed.
+  The preview says which arrived.
+* **An encrypted ingest costs a third copy on disk.** `zipfile` seeks, so the archive has to
+  exist whole before it can be read: Django's upload temp file, the page's held copy, and the
+  decrypted plaintext beside it. At the 4 GiB upload ceiling that is a ~12 GiB peak. The
+  plaintext is deleted when the bundle closes, on the refusal paths too.
+
+Two implementations have to agree byte for byte, so `envelope.encrypt_to_path` is a Python
+reference of what the script does - every edge case is driven through it - and
+`tests/fixtures/golden-bundle.oeb`, written by **real PowerShell 5.1.26100.10248**, is what
+notices if the two ever drift apart.
 
 ## Ingest
 
@@ -144,12 +204,7 @@ ingest.
 
 ## Not built yet
 
-* **Encryption.** The archive is plaintext. The plan: a per-environment RSA keypair generated in
-  the app, the public key baked into the generated script, AES-256-CBC with encrypt-then-HMAC
-  for the archive and RSA-OAEP-SHA256 for the AES key. `AesGcm` and PEM import are both absent
-  from .NET Framework, which is what picks those primitives.
-* **Generation.** The script is static here. It becomes a template with the public key and the
-  client's name substituted in.
 * **Signing.** Unsigned, so the `.cmd` launcher is what makes it start. Group Policy can set the
   execution policy such that nothing but a signed script runs, and no launcher can work around
-  that.
+  that. This is the remaining field risk: a locked-down estate will refuse to start the script at
+  all, and the customer finds out rather than you.

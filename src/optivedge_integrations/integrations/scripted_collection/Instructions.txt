@@ -4,7 +4,7 @@ OptivEdge configuration collection
 What this does
 --------------
 Collects the configuration of the Palo Alto Networks devices in scope for your assessment,
-writes it to files on this machine, and puts them in a single .zip for you to send back.
+writes it to files on this machine, and puts them in a single archive for you to send back.
 
 It is READ-ONLY. Every command it runs is a "show" or a configuration "get". It does not
 change anything on any device.
@@ -43,7 +43,7 @@ How to run it
      interrupted - a dropped connection, a closed window - just run it again: it picks up where
      it stopped and does not re-collect what it already has.
 
-  4. Send back the .zip file it names at the end.
+  4. Send back the archive it names at the end.
 
      The plain files stay in the folder beside it, so you can see exactly what is in it.
 

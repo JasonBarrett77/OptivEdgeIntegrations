@@ -33,6 +33,7 @@ INSTRUCTIONS_NAME = "Instructions.txt"
 
 CLIENT_NAME_TOKEN = "__OPTIVEDGE_CLIENT_NAME__"
 GENERATED_ON_TOKEN = "__OPTIVEDGE_GENERATED_ON__"
+PUBLIC_KEY_TOKEN = "__OPTIVEDGE_PUBLIC_KEY__"
 
 _PACKAGE_DIR = Path(__file__).resolve().parent
 
@@ -63,24 +64,51 @@ def read_source(name: str) -> bytes:
     return (_PACKAGE_DIR / name).read_bytes()
 
 
-def render_script(client_name: str, generated_on: date) -> bytes:
+def render_script(
+    client_name: str,
+    generated_on: date,
+    public_key: str = "",
+) -> bytes:
+    """The script with the engagement's details in it.
+
+    `public_key` left empty leaves the token in place, and the script then writes a PLAINTEXT
+    archive - which is what the committed source does, so it stays runnable and testable with no
+    deployment behind it. A generated script normally carries a key; `CollectionScriptView`
+    decides, and warns when it hands out one that does not.
+    """
     script = read_source(SCRIPT_NAME).decode("utf-8")
     script = script.replace(CLIENT_NAME_TOKEN, _powershell_literal(client_name))
     script = script.replace(GENERATED_ON_TOKEN, generated_on.isoformat())
+    if public_key:
+        script = script.replace(PUBLIC_KEY_TOKEN, _powershell_literal(public_key))
     return script.encode("utf-8")
 
 
-def render_instructions(client_name: str, generated_on: date) -> bytes:
+def render_instructions(
+    client_name: str,
+    generated_on: date,
+    encrypted: bool = False,
+) -> bytes:
     """The instructions with a header naming who they were prepared for.
 
     Prepended rather than substituted: the source file is prose a person edits, and a token
-    sitting in the middle of it would be one more thing to preserve by hand.
+    sitting in the middle of it would be one more thing to preserve by hand. Which is also why
+    the ENCRYPTION note goes here and the body names no file extension - whether the script
+    writes a .zip or a .oeb is decided when it is generated, and the body is one page of prose
+    that should not have to know.
     """
     header = (
         f"Prepared for {client_name}\r\n"
         f"Generated {generated_on.isoformat()}\r\n"
-        "\r\n"
     )
+    if encrypted:
+        header += (
+            "\r\n"
+            "The archive this produces is ENCRYPTED - it is named .oeb and only your Optiv\r\n"
+            "contact can open it. The plain files stay in the folder beside it so you can\r\n"
+            "see exactly what was collected.\r\n"
+        )
+    header += "\r\n"
     return header.encode("utf-8") + read_source(INSTRUCTIONS_NAME)
 
 
@@ -88,6 +116,7 @@ def build_collection_package(
     client_name: str,
     *,
     generated_on: date | None = None,
+    public_key: str = "",
 ) -> CollectionPackage:
     """The .zip to send, and the name to send it under."""
     client_name = (client_name or "").strip()
@@ -96,9 +125,10 @@ def build_collection_package(
     generated_on = generated_on or date.today()
 
     members = {
-        SCRIPT_NAME: render_script(client_name, generated_on),
+        SCRIPT_NAME: render_script(client_name, generated_on, public_key),
         LAUNCHER_NAME: read_source(LAUNCHER_NAME),
-        INSTRUCTIONS_NAME: render_instructions(client_name, generated_on),
+        INSTRUCTIONS_NAME: render_instructions(
+            client_name, generated_on, encrypted=bool(public_key)),
     }
 
     buffer = io.BytesIO()

@@ -44,6 +44,7 @@ from optivedge_integrations.integrations.diagnostics import (
 )
 from optivedge_integrations.integrations.models import (
     ApplianceGroup,
+    CollectionKey,
     EnforcementPoint,
     IntegrationEvent,
     IntegrationRun,
@@ -1651,6 +1652,12 @@ class CollectionScriptView(TemplateView):
             environment.client_name if environment else ""
         )
         context["has_environment"] = environment is not None
+        # THE KEY IS SHOWN WHETHER OR NOT ONE EXISTS. A script generated with no key writes a
+        # plaintext archive, and that is a decision an operator should make knowingly rather
+        # than discover when a customer's whole configuration arrives in the clear.
+        context["collection_key"] = CollectionKey.active()
+        context["retired_keys"] = list(
+            CollectionKey.objects.filter(retired_at__isnull=False)[:10])
         return context
 
     #: Where a previewed bundle waits between the two posts. Held in the SESSION rather than
@@ -1669,16 +1676,45 @@ class CollectionScriptView(TemplateView):
             return self.preview_bundle(request)
         if action == "ingest":
             return self.ingest_bundle(request)
+        if action == "generate_key":
+            return self.generate_key(request)
 
         client_name = (request.POST.get("client_name") or "").strip()
         if not client_name:
             messages.error(request, "Enter the client name to put on the script.")
             return HttpResponseRedirect(reverse("collection_script"))
 
-        package = build_collection_package(client_name)
+        key = CollectionKey.active()
+        if key is None:
+            # NOT REFUSED. An engagement may legitimately agree its own transfer, and a
+            # deployment that has never generated a key should still be able to hand out a
+            # script. But it is said plainly, because the alternative is finding out later.
+            messages.warning(
+                request,
+                "No collection key exists, so this script writes a PLAINTEXT archive - the "
+                "customer's entire configuration, readable by anyone who gets the file. "
+                "Generate a key and download again to have it encrypted.")
+        package = build_collection_package(
+            client_name, public_key=key.script_literal if key else "")
         response = HttpResponse(package.content, content_type="application/zip")
         response["Content-Disposition"] = f'attachment; filename="{package.file_name}"'
         return response
+
+    def generate_key(self, request):
+        """Make a new keypair and retire the one before it.
+
+        Generating does NOT invalidate bundles already in flight: a bundle names the key it was
+        encrypted to and every key is kept, so a script a customer received last month still
+        produces an archive this page can open.
+        """
+        key = CollectionKey.generate(
+            label=(request.POST.get("client_name") or "").strip())
+        messages.success(
+            request,
+            f"Collection key {key.key_id} generated. Scripts downloaded from now on encrypt "
+            f"their archive to it. Download the script again for any customer who already has "
+            f"one - the copy they hold is not encrypted to this key.")
+        return HttpResponseRedirect(reverse("collection_script"))
 
     # --- ingest ---------------------------------------------------------------------------
 
@@ -1773,6 +1809,11 @@ class CollectionScriptView(TemplateView):
                     "oldest": stamps[0] if stamps else None,
                     "newest": stamps[-1] if stamps else None,
                     "cannot_carry": list(SOURCE_TYPES_A_BUNDLE_CANNOT_CARRY),
+                    # SHOWN BECAUSE BOTH ARE ACCEPTED. The plain folder is left on the
+                    # customer's machine deliberately, so a re-zipped plaintext archive is a
+                    # thing an operator will sometimes be handed; which one arrived is theirs
+                    # to know rather than to assume.
+                    "encrypted_to_key_id": bundle.encrypted_to_key_id,
                 }
         except BundleError as exc:
             shutil.rmtree(directory, ignore_errors=True)
