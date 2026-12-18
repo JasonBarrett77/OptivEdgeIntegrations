@@ -25425,6 +25425,54 @@ class CollectionScriptKeyPageTests(_CollectionBundleFixture, TestCase):
         # plaintext it was decrypted to.
         self.assertFalse(_os.path.exists(held))
 
+    def test_the_page_shows_what_it_was_told_rather_than_swallowing_it(self):
+        """`base.html` RENDERS NO MESSAGES, so a page that does not render them itself answers
+        every action with a silently unchanged screen. Generating a key, a refused upload, an
+        archive over the ceiling, a bundle encrypted to a key this deployment does not hold -
+        all of them redirect back here, and all of them were invisible."""
+        from django.contrib.auth import get_user_model
+        from django.core.files.uploadedfile import SimpleUploadedFile
+
+        from optivedge_integrations.integrations.models import CollectionKey
+
+        user = get_user_model().objects.create_user(
+            username="messages-shown", password="x", is_staff=True, is_superuser=True)
+        self.client.force_login(user)
+        self._clean_up_previews()
+
+        # A success: generating a key names it, and the operator can read the name.
+        self.client.post(reverse("collection_script"), {"action": "generate_key"})
+        shown = self.client.get(reverse("collection_script")).content.decode()
+        self.assertIn(CollectionKey.active().key_id, shown)
+
+        # An error: a file that is not an archive at all.
+        self.client.post(reverse("collection_script"), {
+            "action": "preview",
+            "bundle": SimpleUploadedFile("notes.txt", b"not an archive",
+                                         content_type="text/plain")})
+        shown = self.client.get(reverse("collection_script")).content.decode()
+
+        self.assertIn("not a readable .zip archive", shown)
+        self.assertIn("bg-red-50", shown)
+
+    def test_a_warning_does_not_look_like_good_news(self):
+        """THE LINE THAT MATTERS MOST ON AN INGEST IS A WARNING - that nothing is in scope, so
+        nothing was normalized. Rendered in the same blue as the counts above it, it reads as
+        part of a successful result."""
+        from django.contrib.auth import get_user_model
+
+        user = get_user_model().objects.create_user(
+            username="warning-reader", password="x", is_staff=True, is_superuser=True)
+        self.client.force_login(user)
+        self._clean_up_previews()
+
+        # A keyless download warns; the warning must be legible as a warning when next read.
+        self.client.post(reverse("collection_script"), {"client_name": "Contoso Manufacturing"})
+        shown = self.client.get(reverse("collection_script")).content.decode()
+
+        self.assertIn("PLAINTEXT archive", shown)
+        self.assertIn("bg-amber-50", shown)
+
     def test_a_new_key_retires_the_old_one_and_the_page_counts_it(self):
         from optivedge_integrations.integrations.models import CollectionKey
 

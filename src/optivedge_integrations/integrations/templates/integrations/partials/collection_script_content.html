@@ -6,6 +6,24 @@
                 <h1 class="text-sm font-semibold text-slate-900">Collection Script</h1>
             </div>
 
+            {% comment %}
+            WITHOUT THIS THE PAGE SWALLOWS EVERY ANSWER IT GIVES. `base.html` renders no
+            messages, and this page's own actions all redirect back to it: generating a key, a
+            refused upload, an archive over the ceiling, a bundle encrypted to a key this
+            deployment does not hold, an ingest refused because a collection is already running.
+            The station detail page renders them, which is why an ingest that lands on one
+            station appeared to work while every error here was silent.
+            {% endcomment %}
+            {% if messages %}
+            <div class="flex shrink-0 flex-col gap-2 border-b border-slate-200 px-4 py-2.5">
+                {% for message in messages %}
+                <div class="border px-3 py-2 text-sm leading-5 {% if message.tags == 'error' %}border-red-200 bg-red-50 text-red-800{% elif message.tags == 'warning' %}border-amber-200 bg-amber-50 text-amber-800{% else %}border-blue-200 bg-blue-50 text-blue-800{% endif %}">
+                    {{ message }}
+                </div>
+                {% endfor %}
+            </div>
+            {% endif %}
+
             <div class="min-h-0 flex-1 overflow-auto bg-white px-4 py-4">
                 <div class="max-w-3xl space-y-6">
 

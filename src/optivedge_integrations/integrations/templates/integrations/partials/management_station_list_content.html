@@ -8,6 +8,22 @@
                     <a href="{% url 'management_station_create' %}" class="inline-flex h-8 items-center justify-center border border-blue-300 bg-blue-50 px-3 text-sm font-medium whitespace-nowrap text-blue-700 hover:bg-blue-100 focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-blue-500/20">Create</a>
                 </div>
             </div>
+
+            {% comment %}
+            AN INGEST OF A BUNDLE HOLDING MORE THAN ONE STATION LANDS HERE, and so does one where
+            no station landed at all. Its whole report - what was discovered, which serials had no
+            configuration, which stations failed - is written as messages, and without this block
+            the operator arrives at an unchanged list with nothing to read.
+            {% endcomment %}
+            {% if messages %}
+            <div class="flex shrink-0 flex-col gap-2 border-b border-slate-200 px-4 py-2.5">
+                {% for message in messages %}
+                <div class="border px-3 py-2 text-sm leading-5 {% if message.tags == 'error' %}border-red-200 bg-red-50 text-red-800{% elif message.tags == 'warning' %}border-amber-200 bg-amber-50 text-amber-800{% else %}border-blue-200 bg-blue-50 text-blue-800{% endif %}">
+                    {{ message }}
+                </div>
+                {% endfor %}
+            </div>
+            {% endif %}
             <div class="min-h-0 flex-1 overflow-auto">
                 <table class="min-w-full table-fixed border-separate border-spacing-0">
                     <thead>
