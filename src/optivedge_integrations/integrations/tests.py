@@ -1,6 +1,7 @@
 import ipaddress
 from datetime import timedelta
 from pathlib import Path
+import shutil
 import tempfile
 import re
 import base64
@@ -23843,6 +23844,27 @@ class _CollectionBundleFixture:
     FOLDER = "panorama.scripted_8443"
     COLLECTED = "2026-11-03T15:37:36Z"
 
+    def _clean_up_previews(self):
+        """Remove preview directories this test creates.
+
+        A PREVIEW THAT IS NEVER INGESTED IS LEFT ON PURPOSE - the view sweeps what is older than
+        a day, because a customer may come back to the page. In a test suite nothing is ever a
+        day old, so every page test that previews without ingesting leaves a directory behind;
+        eighty-seven of them accumulated before this was noticed. Call this from `setUp`.
+        """
+        import glob
+        import os
+        import tempfile
+
+        before = set(glob.glob(os.path.join(tempfile.gettempdir(), "optivedge-bundle-*")))
+
+        def sweep():
+            for path in glob.glob(os.path.join(tempfile.gettempdir(), "optivedge-bundle-*")):
+                if path not in before:
+                    shutil.rmtree(path, ignore_errors=True)
+
+        self.addCleanup(sweep)
+
     # --- building a bundle ---------------------------------------------------------------
 
     @staticmethod
@@ -23866,11 +23888,16 @@ class _CollectionBundleFixture:
         return entry
 
     def _bundle_bytes(self, files, *, items=None, stations=None, schema_version=1,
-                      root="", manifest_overrides=None):
+                      root="", manifest_overrides=None, separator="\\"):
         """A .zip holding `files` (served path -> bytes) and a manifest describing them.
 
-        Manifest paths are written WITH BACKSLASHES, because `Join-Path` does and
-        `CreateFromDirectory` does not - the mismatch that would otherwise resolve nothing.
+        BOTH THE MANIFEST PATHS AND THE ZIP ENTRY NAMES USE BACKSLASHES BY DEFAULT, because that
+        is what a real bundle holds. `Join-Path` puts them in the manifest, and - measured
+        2026-12-18 against a bundle from a real Panorama - `CreateFromDirectory` on .NET
+        Framework writes them into the ENTRY NAMES too, which appendix 4.4.17.1 of the zip
+        specification forbids. A fixture that wrote forward slashes passed forty-eight tests
+        while no real bundle could be read at all; `separator="/"` is kept for the one test that
+        covers a customer re-zipping the folder by hand.
         """
         import io
         import json
@@ -23906,7 +23933,9 @@ class _CollectionBundleFixture:
         with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
             archive.writestr(f"{root}manifest.json", json.dumps(manifest))
             for path, data in files.items():
-                archive.writestr(f"{root}{path}", data)
+                archive.writestr(
+                    f"{root}{path}".replace("/", separator) if separator != "/"
+                    else f"{root}{path}", data)
         buffer.seek(0)
         return buffer
 
@@ -23951,6 +23980,33 @@ class CollectionBundleIngestTests(_CollectionBundleFixture, TestCase):
     not a dict handed straight to persistence. The parse is half of what can go wrong:
     `force_list`, the null result of a config read, and the bytes themselves.
     """
+
+    def test_a_member_is_found_whichever_separator_the_archive_used(self):
+        """THE DEFECT THAT MADE EVERY REAL BUNDLE UNREADABLE. Appendix 4.4.17.1 of the zip
+        specification requires forward slashes in entry names; `CreateFromDirectory` on .NET
+        Framework writes BACKSLASHES, measured 2026-12-18 against a bundle from a real Panorama.
+        A reader that looked a manifest path up by string equality found nothing, and because the
+        station's two files are read first, an ingest reported two missing files and silently did
+        nothing else at all. Both separators are read now; neither may be assumed again."""
+        import zipfile
+
+        from optivedge_integrations.integrations.scripted_collection.ingest import open_bundle
+
+        files = self._files()
+        for separator, label in (("\\", "windows"), ("/", "compliant")):
+            with self.subTest(separator=label):
+                buffer = self._bundle_bytes(files, separator=separator)
+                with zipfile.ZipFile(buffer) as archive:
+                    written = [n for n in archive.namelist() if n != "manifest.json"]
+                self.assertTrue(
+                    all((separator in n) or ("/" not in n and "\\" not in n) for n in written),
+                    f"the fixture did not write {label} separators: {written[:2]}")
+
+                buffer.seek(0)
+                with open_bundle(buffer) as bundle:
+                    self.assertEqual(len(bundle.items), len(files))
+                    for item in bundle.items:
+                        self.assertTrue(bundle.read_bytes(item), item.path)
 
     # --- the station and its topology ----------------------------------------------------
 
@@ -24349,6 +24405,7 @@ class CollectionScriptIngestPageTests(_CollectionBundleFixture, TestCase):
     def setUp(self):
         from django.contrib.auth import get_user_model
 
+        self._clean_up_previews()
         user = get_user_model().objects.create_user(
             username="ingest-tester", password="x", is_staff=True, is_superuser=True)
         self.client.force_login(user)
@@ -24654,6 +24711,7 @@ class CollectionScriptIngestHygieneTests(_CollectionBundleFixture, TestCase):
     def setUp(self):
         from django.contrib.auth import get_user_model
 
+        self._clean_up_previews()
         user = get_user_model().objects.create_user(
             username="hygiene-tester", password="x", is_staff=True, is_superuser=True)
         self.client.force_login(user)

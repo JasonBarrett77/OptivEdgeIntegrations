@@ -108,9 +108,18 @@ ingest.
 
 * **The manifest is the contract.** Only items whose status is `ok` are read - a `failed` item's
   file is deleted by the script, and an `error` item's file is a PAN-OS error envelope, which is
-  not configuration. Manifest paths are Windows-separated and zip entries are not, so every path
-  is normalized before it is looked up. A file in a folder the manifest does not name as a
-  station is reported, not silently dropped.
+  not configuration. A file in a folder the manifest does not name as a station is reported, not
+  silently dropped.
+* **BOTH SIDES USE BACKSLASHES, WHICH THE ZIP SPECIFICATION FORBIDS.** `Join-Path` puts Windows
+  separators in the manifest, and - measured 2026-12-18 against a bundle from a real Panorama -
+  `CreateFromDirectory` on .NET Framework writes them into the ENTRY NAMES as well, against
+  appendix 4.4.17.1. This was found the first time a real bundle was ingested, after forty-eight
+  tests built on fixtures that wrote the compliant separator and passed: every member lookup
+  failed, and because the station's two files are read first, the ingest reported two failures
+  and quietly did nothing else. Members are now indexed by a normalized name, so either
+  separator reads - a customer who re-zips the plain folder by hand produces the compliant one.
+  `tests/fixtures/golden-bundle.oeb` is a real `CreateFromDirectory` archive and holds the
+  backslashes, so nothing can quietly go back to assuming otherwise.
 * **Snapshots are dated when the DEVICE answered**, from the manifest, never from the clock at
   ingest time. Every reader in this package orders on `-collected_at`, so defaulting to now would
   make an old bundle outrank a recent live collection across the whole estate.

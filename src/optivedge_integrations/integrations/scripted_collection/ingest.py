@@ -6,6 +6,14 @@ module's whole job is to build `PANOSCollectedResponse` objects out of files. No
 persists, normalizes or decides topology - `flows.ingest_collection_bundle` does that, through the
 same `persist_*` and `normalize_*` functions a live collection uses.
 
+SEPARATORS ARE WINDOWS ON BOTH SIDES, WHICH THE ZIP SPEC SAYS THEY MUST NOT BE. `Join-Path`
+builds `stations\\host\\station\\x.xml` into the manifest, and - MEASURED 2026-12-18 against a real
+bundle from a real Panorama - `[System.IO.Compression.ZipFile]::CreateFromDirectory` on .NET
+Framework writes those BACKSLASHES INTO THE ENTRY NAMES TOO. APPENDIX 4.4.17.1 of the zip
+specification requires forward slashes; .NET Framework does not comply, and .NET Core fixed it
+later. So neither separator can be assumed: every member is indexed by a normalized name and
+looked up through that index, never by string equality against `namelist()`.
+
 THE MANIFEST IS THE CONTRACT. Only items whose status is `ok` are read. The distinction matters
 more than it looks: a `failed` item's file is DELETED by the script, but an `error` item's file
 STAYS ON DISK holding a PAN-OS error envelope. Walking the tree instead of the manifest would
@@ -215,6 +223,9 @@ class CollectionBundle:
     """
 
     archive: zipfile.ZipFile
+    #: Normalized member name -> the name the archive ACTUALLY holds. Built once at open time,
+    #: because the two differ on every bundle a real Windows machine produces.
+    members: dict[str, str]
     root: str
     schema_version: int
     script_version: str
@@ -240,12 +251,12 @@ class CollectionBundle:
         self.close()
 
     def read_bytes(self, item: BundleItem) -> bytes:
-        member = f"{self.root}{item.path}" if self.root else item.path
-        try:
-            info = self.archive.getinfo(member)
-        except KeyError as exc:
+        wanted = f"{self.root}{item.path}" if self.root else item.path
+        member = self.members.get(wanted)
+        if member is None:
             raise BundleError(
-                f"the manifest lists {item.path} but the archive does not hold it") from exc
+                f"the manifest lists {item.path} but the archive does not hold it")
+        info = self.archive.getinfo(member)
         _check_member(info)
         data = self.archive.read(member)
         # THE SCRIPT'S SUCCESS TEST READS ONLY THE FIRST 512 BYTES, so a 40 MB merged config cut
@@ -366,22 +377,45 @@ def _locate(path: str) -> tuple[str, str, str, str, str]:
     raise BundleError(f"a manifest path is not in the bundle's layout: {path}")
 
 
-def _manifest_root(archive: zipfile.ZipFile) -> tuple[str, dict[str, Any]]:
+def _member_index(archive: zipfile.ZipFile) -> dict[str, str]:
+    """Normalized member name -> the name the archive actually holds.
+
+    BUILT ONCE RATHER THAN NORMALIZING AT EVERY LOOKUP, and it has to exist at all because a real
+    bundle's entry names carry backslashes (see this module's docstring). Where two entries
+    normalize to the same name - which a hand-built archive could do - the FIRST is kept, so a
+    later entry cannot displace the file the manifest meant.
+    """
+    index: dict[str, str] = {}
+    for info in archive.infolist():
+        if info.is_dir():
+            continue
+        normalized = info.filename.replace("\\", "/").lstrip("/")
+        index.setdefault(normalized, info.filename)
+    return index
+
+
+def _manifest_root(
+    archive: zipfile.ZipFile,
+    members: dict[str, str],
+) -> tuple[str, dict[str, Any]]:
     """The manifest, and the prefix every other member sits under.
 
     `CreateFromDirectory(..., includeBaseDirectory: $false)` writes members at the archive root,
     but a customer who re-zips the folder by hand produces one wrapping directory. Both are
     accepted; anything else is refused rather than guessed at.
     """
-    names = [n for n in archive.namelist() if not n.endswith("/")]
-    candidates = [n for n in names if n == "manifest.json" or n.endswith("/manifest.json")]
+    candidates = [
+        name for name in members
+        if name == "manifest.json" or name.endswith("/manifest.json")
+    ]
     if not candidates:
         raise BundleError(
             "this archive holds no manifest.json, so it is not a collection bundle")
-    member = min(candidates, key=lambda n: n.count("/"))
-    if member.count("/") > 1:
-        raise BundleError(f"manifest.json is nested too deeply in the archive: {member}")
-    root = member[: -len("manifest.json")]
+    name = min(candidates, key=lambda n: n.count("/"))
+    if name.count("/") > 1:
+        raise BundleError(f"manifest.json is nested too deeply in the archive: {name}")
+    root = name[: -len("manifest.json")]
+    member = members[name]
     info = archive.getinfo(member)
     _check_member(info)
     try:
@@ -405,7 +439,8 @@ def open_bundle(source: Any) -> CollectionBundle:
         if total > MAX_TOTAL_BYTES:
             raise BundleError(
                 f"the archive expands to {total} bytes, over this reader's ceiling")
-        root, manifest = _manifest_root(archive)
+        members = _member_index(archive)
+        root, manifest = _manifest_root(archive, members)
 
         version = manifest.get("schema_version")
         if version not in SUPPORTED_SCHEMA_VERSIONS:
@@ -490,6 +525,7 @@ def open_bundle(source: Any) -> CollectionBundle:
 
         return CollectionBundle(
             archive=archive,
+            members=members,
             root=root,
             schema_version=int(version),
             script_version=str(manifest.get("script_version") or ""),
